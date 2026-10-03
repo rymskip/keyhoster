@@ -1,0 +1,17 @@
+[auth]
+provider = "github"
+web_url = "https://github.com/"
+api_url = "https://api.github.com/"
+client_id = "replace-with-device-enabled-oauth-application-id"
+
+[[projects]]
+id = 1
+path = "example/repository"
+
+[[projects.sets]]
+name = "development"
+minimum_access_level = 30
+
+[[projects.sets.variables]]
+name = "DATABASE_PASSWORD"
+object_id = "github/project-1/development/DATABASE_PASSWORD"

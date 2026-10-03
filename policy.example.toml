@@ -1,0 +1,17 @@
+# Supply this file through KEYHOSTER_POLICY at build time after configuring it.
+[auth]
+provider = "gitlab"
+base_url = "https://gitlab.com/"
+client_id = "replace-with-registered-public-application-id"
+redirect_uri = "http://127.0.0.1:8765/callback"
+
+[[projects]]
+id = 1
+
+[[projects.sets]]
+name = "development"
+minimum_access_level = 30
+
+[[projects.sets.variables]]
+name = "DATABASE_PASSWORD"
+object_id = "gitlab/project-1/development/DATABASE_PASSWORD"

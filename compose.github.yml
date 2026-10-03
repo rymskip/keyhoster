@@ -1,0 +1,6 @@
+services:
+  keyhoster:
+    environment:
+      GITHUB_CLIENT_SECRET_PATH: /run/keyhoster/github-client-secret
+    volumes:
+      - ${GITHUB_CLIENT_SECRET_FILE:?Set the GitHub OAuth secret file}:/run/keyhoster/github-client-secret:ro

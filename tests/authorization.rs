@@ -1,0 +1,283 @@
+mod support;
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use keyhoster_sdk::{config::LoginConfig, types::Environment};
+use std::sync::atomic::Ordering;
+use support::{fixture, policy};
+use tower::ServiceExt;
+
+async fn request(
+    fixture: &support::Fixture,
+    token: Option<&str>,
+    project_id: u64,
+) -> axum::response::Response {
+    let mut request = Request::builder().uri(format!("/v1/projects/{project_id}/sets/development"));
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    fixture
+        .router
+        .clone()
+        .oneshot(request.body(Body::empty()).expect("request body"))
+        .await
+        .expect("route response")
+}
+
+#[tokio::test]
+async fn effective_developer_access_retrieves_only_that_project() {
+    let fixture = fixture(policy()).await;
+    let response = request(&fixture, Some("allowed"), 1).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let environment: Environment = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("response bytes"),
+    )
+    .expect("environment response");
+    assert_eq!(environment.project_id, 1);
+    assert_eq!(
+        environment
+            .variables
+            .get("DATABASE_PASSWORD")
+            .map(|value| value.as_str()),
+        Some("fixture-secret")
+    );
+    let calls = fixture.state.kms_calls.load(Ordering::SeqCst);
+    assert_eq!(
+        request(&fixture, Some("allowed"), 2).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fixture.state.kms_calls.load(Ordering::SeqCst), calls);
+}
+
+#[tokio::test]
+async fn every_pull_rechecks_membership_including_downgrade_and_removal() {
+    let fixture = fixture(policy()).await;
+    assert_eq!(
+        request(&fixture, Some("allowed"), 1).await.status(),
+        StatusCode::OK
+    );
+    fixture.state.roles.lock().expect("role lock").insert(1, 20);
+    assert_eq!(
+        request(&fixture, Some("allowed"), 1).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    fixture.state.roles.lock().expect("role lock").remove(&1);
+    assert_eq!(
+        request(&fixture, Some("allowed"), 1).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fixture.state.kms_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn authentication_and_membership_failures_never_reach_cosmian() {
+    let fixture = fixture(policy()).await;
+    for token in [
+        None,
+        Some("invalid"),
+        Some("wrong-client"),
+        Some("wrong-scope"),
+        Some("expired"),
+        Some("wrong-user"),
+        Some("blocked"),
+    ] {
+        assert_eq!(
+            request(&fixture, token, 1).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "token case {token:?}"
+        );
+    }
+    for token in ["expired-membership", "pending-membership"] {
+        assert_eq!(
+            request(&fixture, Some(token), 1).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        request(&fixture, Some("outage"), 1).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        request(&fixture, Some("allowed"), 99).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(fixture.state.kms_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn roles_and_environment_sets_are_checked_independently() {
+    let mut policy = policy();
+    policy.projects[0].sets[0].minimum_access_level = 40;
+    let fixture = fixture(policy).await;
+    for (role, expected) in [
+        (5, StatusCode::FORBIDDEN),
+        (10, StatusCode::FORBIDDEN),
+        (20, StatusCode::FORBIDDEN),
+        (30, StatusCode::FORBIDDEN),
+        (40, StatusCode::OK),
+        (50, StatusCode::OK),
+    ] {
+        fixture
+            .state
+            .roles
+            .lock()
+            .expect("role lock")
+            .insert(1, role);
+        assert_eq!(
+            request(&fixture, Some("allowed"), 1).await.status(),
+            expected
+        );
+    }
+    let response = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/projects/1/sets/production")
+                .header("authorization", "Bearer allowed")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn partial_cosmian_failure_returns_no_environment_values() {
+    let mut policy = policy();
+    policy.projects[0].sets[0]
+        .variables
+        .push(keyhoster::policy::Variable {
+            name: "MISSING".to_owned(),
+            object_id: "project-1/MISSING".to_owned(),
+        });
+    let fixture = fixture(policy).await;
+    let response = request(&fixture, Some("allowed"), 1).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = to_bytes(response.into_body(), 1024)
+        .await
+        .expect("error bytes");
+    assert!(!String::from_utf8_lossy(&bytes).contains("fixture-secret"));
+    assert_eq!(fixture.state.kms_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn build_policy_rejects_ambiguous_or_underprivileged_mappings() {
+    let valid = policy();
+    valid.validate().expect("valid policy");
+    let mut duplicate = valid.clone();
+    duplicate.projects[1].sets[0].variables[0].object_id =
+        duplicate.projects[0].sets[0].variables[0].object_id.clone();
+    assert!(duplicate.validate().is_err());
+    let mut invalid_role = valid.clone();
+    invalid_role.projects[0].sets[0].minimum_access_level = 20;
+    assert!(invalid_role.validate().is_err());
+    let mut invalid_name = valid.clone();
+    invalid_name.projects[0].sets[0].variables[0].name = "PASSWORD\nINJECTED".to_owned();
+    assert!(invalid_name.validate().is_err());
+    let mut empty = valid.clone();
+    empty.projects.clear();
+    assert!(empty.validate().is_err());
+    let mut insecure = valid;
+    if let LoginConfig::Gitlab { base_url, .. } = &mut insecure.auth {
+        base_url.set_scheme("http").expect("URL scheme");
+    } else {
+        panic!("fixture must use GitLab");
+    }
+    assert!(insecure.validate().is_err());
+}
+
+fn github_policy() -> keyhoster::policy::Policy {
+    let mut policy = policy();
+    policy.auth = LoginConfig::Github {
+        web_url: url::Url::parse("https://github.com/").expect("GitHub web URL"),
+        api_url: url::Url::parse("https://api.github.com/").expect("GitHub API URL"),
+        client_id: "fixture-client".to_owned(),
+    };
+    for project in &mut policy.projects {
+        project.path = Some(format!("fixture/project-{}", project.id));
+    }
+    policy.validate().expect("GitHub policy");
+    policy
+}
+
+#[tokio::test]
+async fn github_requires_current_write_access_and_stable_repository_id() {
+    let fixture = fixture(github_policy()).await;
+    assert_eq!(
+        request(&fixture, Some("allowed"), 1).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        request(&fixture, Some("allowed"), 2).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    for token in ["reassigned", "archived", "disabled", "missing-permissions"] {
+        assert_eq!(
+            request(&fixture, Some(token), 1).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    fixture.state.roles.lock().expect("role lock").insert(1, 20);
+    assert_eq!(
+        request(&fixture, Some("allowed"), 1).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    fixture.state.roles.lock().expect("role lock").remove(&1);
+    assert_eq!(
+        request(&fixture, Some("allowed"), 1).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fixture.state.kms_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn github_rejects_invalid_app_tokens_scopes_expiry_and_identity() {
+    let fixture = fixture(github_policy()).await;
+    for token in [
+        "invalid",
+        "wrong-client",
+        "wrong-scope",
+        "expired",
+        "wrong-user",
+    ] {
+        assert_eq!(
+            request(&fixture, Some(token), 1).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "token {token}"
+        );
+    }
+    assert_eq!(
+        request(&fixture, Some("outage"), 1).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fixture.state.kms_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn github_maintain_and_admin_thresholds_are_distinct() {
+    for (minimum, role, status) in [
+        (40, 30, StatusCode::FORBIDDEN),
+        (40, 40, StatusCode::OK),
+        (40, 50, StatusCode::OK),
+        (50, 40, StatusCode::FORBIDDEN),
+        (50, 50, StatusCode::OK),
+    ] {
+        let mut policy = github_policy();
+        policy.projects[0].sets[0].minimum_access_level = minimum;
+        let fixture = fixture(policy).await;
+        fixture
+            .state
+            .roles
+            .lock()
+            .expect("role lock")
+            .insert(1, role);
+        assert_eq!(request(&fixture, Some("allowed"), 1).await.status(), status);
+    }
+}

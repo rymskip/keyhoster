@@ -1,0 +1,46 @@
+services:
+  keyhoster:
+    build:
+      context: .
+      args:
+        KEYHOSTER_POLICY_FILE: ${KEYHOSTER_POLICY_FILE:-policy.toml}
+    environment:
+      KEYHOSTER_LISTEN: 0.0.0.0:8080
+      COSMIAN_KMS_URL: https://kms:9998
+      COSMIAN_CLIENT_CERT_PATH: /run/keyhoster/client.crt
+      COSMIAN_CLIENT_KEY_PATH: /run/keyhoster/client.key
+      COSMIAN_CA_PATH: /run/keyhoster/ca.crt
+    volumes:
+      - ${KEYHOSTER_CERT_DIR:-./certs}/keyhoster.crt:/run/keyhoster/client.crt:ro
+      - ${KEYHOSTER_CERT_DIR:-./certs}/keyhoster.key:/run/keyhoster/client.key:ro
+      - ${KEYHOSTER_CERT_DIR:-./certs}/ca.crt:/run/keyhoster/ca.crt:ro
+    expose:
+      - "8080"
+    depends_on:
+      - kms
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+  kms:
+    image: ghcr.io/cosmian/kms:5.28.0
+    command:
+      - --tls-cert-file=/run/kms/server.crt
+      - --tls-key-file=/run/kms/server.key
+      - --clients-ca-cert-file=/run/kms/ca.crt
+      - --root-data-path=/data
+      - --sqlite-path=/data/sqlite
+      - --audit-enable
+    environment:
+      RUST_LOG: info
+    volumes:
+      - kms-data:/data
+      - ${KEYHOSTER_CERT_DIR:-./certs}/server.crt:/run/kms/server.crt:ro
+      - ${KEYHOSTER_CERT_DIR:-./certs}/server.key:/run/kms/server.key:ro
+      - ${KEYHOSTER_CERT_DIR:-./certs}/ca.crt:/run/kms/ca.crt:ro
+    restart: unless-stopped
+
+volumes:
+  kms-data:

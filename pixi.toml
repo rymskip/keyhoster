@@ -1,0 +1,36 @@
+[workspace]
+channels = ["conda-forge", "https://prefix.dev/brads-forge"]
+name = "keyhoster"
+platforms = ["linux-64", "osx-arm64", "osx-64"]
+
+[dependencies]
+openssl = "*"
+python = ">=3.14"
+rustup = "*"
+
+[activation]
+scripts = ["scripts/activate-rust.sh"]
+
+[activation.env]
+CARGO_HOME = "$HOME/.cargo"
+OPENSSL_CONF = "$CONDA_PREFIX/ssl/openssl.cnf"
+OPENSSL_MODULES = "$CONDA_PREFIX/lib/ossl-modules"
+RUSTUP_HOME = "$HOME/.pixi/envs/rustup/.rustup"
+
+[tasks]
+build = "cargo build --release"
+"build:container" = "docker build ."
+"check:sdk:types" = "cargo check -p keyhoster_sdk --no-default-features"
+dev = "cargo run -- serve"
+fmt = "cargo fmt --all"
+lint = "cargo clippy --workspace --all-targets -- -D warnings"
+pull = "cargo run -- pull"
+provision = "cargo run -- provision"
+test = "cargo test --workspace"
+"test:container" = "bash -c 'docker run --rm \"${KEYHOSTER_TEST_IMAGE:-keyhoster-proof:local}\" --help'"
+"test:sdk" = "cargo test -p keyhoster_sdk"
+"test:certificates" = "python scripts/test-certificates.py"
+"test:cosmian" = "cargo run --example cosmian_probe"
+"test:cosmian:start" = "docker compose -p keyhoster-proof -f tests/compose.yml up --wait --wait-timeout 120"
+"test:cosmian:stop" = "docker compose -p keyhoster-proof -f tests/compose.yml down"
+verify = "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"

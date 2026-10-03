@@ -1,0 +1,17 @@
+services:
+  kms:
+    image: ghcr.io/cosmian/kms:5.28.0
+    command:
+      - --tls-cert-file=/certs/server.crt
+      - --tls-key-file=/certs/server.key
+      - --clients-ca-cert-file=/certs/ca.crt
+      - --sqlite-path=/tmp/keyhoster-proof
+    ports:
+      - "127.0.0.1:${KEYHOSTER_TEST_KMS_PORT:-19998}:9998"
+    volumes:
+      - ${KEYHOSTER_TEST_CERT_DIR:?Set throwaway certificate directory}:/certs:ro
+    healthcheck:
+      test: [CMD, wget, -q, --no-check-certificate, -O, /dev/null, https://localhost:9998/version]
+      interval: 2s
+      timeout: 2s
+      retries: 30
