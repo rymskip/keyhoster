@@ -1,0 +1,8 @@
+/target/
+/.pixi/
+/.env
+/policy.toml
+/certs/
+*.pem
+*.key
+*.p12
