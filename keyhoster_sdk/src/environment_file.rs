@@ -57,7 +57,12 @@ pub fn read(path: &Path) -> Result<BTreeMap<String, Zeroizing<String>>> {
                 line.zeroize();
                 anyhow::anyhow!("malformed environment entry at byte {position}")
             }
-            cause => anyhow::Error::new(cause).context("read environment entry"),
+            dotenvy::Error::Io(cause) => {
+                anyhow::Error::new(cause).context("read environment entry")
+            }
+            // Variants other than I/O can carry environment values, so their contents stay out.
+            dotenvy::Error::EnvVar(_) => anyhow::anyhow!("environment variable lookup failed"),
+            _ => anyhow::anyhow!("unreadable environment entry"),
         })?;
         ensure!(
             valid_variable_name(&name),
