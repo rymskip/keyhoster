@@ -25,7 +25,10 @@ pub async fn body(mut response: Response) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
     while let Some(chunk) = response.chunk().await.context("read upstream response")? {
         ensure!(
-            bytes.len() + chunk.len() <= MAX_BODY,
+            bytes
+                .len()
+                .checked_add(chunk.len())
+                .is_some_and(|total| total <= MAX_BODY),
             "upstream response exceeds size limit"
         );
         bytes.extend_from_slice(&chunk);

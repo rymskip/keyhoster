@@ -8,7 +8,11 @@ async fn main() -> Result<()> {
     let certs = PathBuf::from(
         std::env::var_os("KEYHOSTER_TEST_CERT_DIR").context("set KEYHOSTER_TEST_CERT_DIR")?,
     );
-    let port = std::env::var("KEYHOSTER_TEST_KMS_PORT").unwrap_or_else(|_| "19998".to_owned());
+    let port: u16 = match std::env::var("KEYHOSTER_TEST_KMS_PORT") {
+        Ok(port) => port.parse().context("parse KEYHOSTER_TEST_KMS_PORT")?,
+        Err(std::env::VarError::NotPresent) => 19998,
+        Err(cause) => return Err(cause).context("read KEYHOSTER_TEST_KMS_PORT"),
+    };
     let url = Url::parse(&format!("https://127.0.0.1:{port}/")).context("test Cosmian URL")?;
     let connect = |identity: &str| {
         Cosmian::mtls(

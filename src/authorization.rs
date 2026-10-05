@@ -1,4 +1,9 @@
-use crate::{error::ApiError, github::GitHub, gitlab::GitLab, policy::Project};
+use crate::{
+    error::ApiError,
+    github::GitHub,
+    gitlab::GitLab,
+    policy::{AccessLevel, Project},
+};
 
 pub struct Principal {
     pub id: u64,
@@ -24,7 +29,7 @@ impl Authorization {
         token: &str,
         user: &Principal,
         project: &Project,
-        minimum_access_level: u8,
+        minimum_access_level: AccessLevel,
     ) -> Result<(), ApiError> {
         match self {
             Self::Gitlab(provider) => {

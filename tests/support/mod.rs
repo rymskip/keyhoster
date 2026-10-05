@@ -20,7 +20,7 @@ use keyhoster::{
     cosmian::Cosmian,
     github::GitHub,
     gitlab::GitLab,
-    policy::{EnvironmentSet, Policy, Project, Variable},
+    policy::{AccessLevel, EnvironmentSet, Policy, Project, Variable},
     server::{AppState, router},
 };
 use keyhoster_sdk::{config::LoginConfig, http};
@@ -185,6 +185,8 @@ async fn github_repository(
     let disabled = token(&headers) == "Bearer disabled";
     let permissions = if token(&headers) == "Bearer missing-permissions" {
         "null".to_owned()
+    } else if token(&headers) == "Bearer without-maintain" {
+        format!(r#"{{"push":{},"admin":{}}}"#, role >= 30, role >= 50)
     } else {
         format!(
             r#"{{"push":{},"maintain":{},"admin":{}}}"#,
@@ -289,7 +291,7 @@ pub fn policy() -> Policy {
                 path: None,
                 sets: vec![EnvironmentSet {
                     name: "development".to_owned(),
-                    minimum_access_level: 30,
+                    minimum_access_level: AccessLevel::Developer,
                     variables: vec![Variable {
                         name: "DATABASE_PASSWORD".to_owned(),
                         object_id: format!("project-{id}/DATABASE_PASSWORD"),

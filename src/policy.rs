@@ -22,8 +22,42 @@ pub struct Project {
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentSet {
     pub name: String,
-    pub minimum_access_level: u8,
+    pub minimum_access_level: AccessLevel,
     pub variables: Vec<Variable>,
+}
+
+/// Minimum repository role, on GitLab's numeric access-level scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub enum AccessLevel {
+    Developer,
+    Maintainer,
+    Owner,
+}
+
+impl TryFrom<u8> for AccessLevel {
+    type Error = anyhow::Error;
+
+    fn try_from(level: u8) -> Result<Self> {
+        match level {
+            30 => Ok(Self::Developer),
+            40 => Ok(Self::Maintainer),
+            50 => Ok(Self::Owner),
+            other => anyhow::bail!(
+                "minimum role {other} must be Developer (30), Maintainer (40), or Owner (50)"
+            ),
+        }
+    }
+}
+
+impl From<AccessLevel> for u8 {
+    fn from(level: AccessLevel) -> Self {
+        match level {
+            AccessLevel::Developer => 30,
+            AccessLevel::Maintainer => 40,
+            AccessLevel::Owner => 50,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -74,10 +108,6 @@ impl Policy {
                 ensure!(
                     valid_set_name(&set.name) && set_names.insert(&set.name),
                     "invalid or duplicate set name"
-                );
-                ensure!(
-                    [30, 40, 50].contains(&set.minimum_access_level),
-                    "minimum role must be Developer (30), Maintainer (40), or Owner (50)"
                 );
                 ensure!(
                     !set.variables.is_empty(),

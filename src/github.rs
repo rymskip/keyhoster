@@ -1,4 +1,8 @@
-use crate::{authorization::Principal, error::ApiError, policy::Project};
+use crate::{
+    authorization::Principal,
+    error::ApiError,
+    policy::{AccessLevel, Project},
+};
 use chrono::{DateTime, Utc};
 use keyhoster_sdk::http;
 use reqwest::{Client, RequestBuilder, StatusCode};
@@ -51,7 +55,9 @@ struct Repository {
 struct Permissions {
     push: bool,
     admin: bool,
-    maintain: Option<bool>,
+    // Servers without the Maintain role omit the field.
+    #[serde(default)]
+    maintain: bool,
 }
 
 impl GitHub {
@@ -145,7 +151,7 @@ impl GitHub {
         &self,
         token: &str,
         project: &Project,
-        minimum_access_level: u8,
+        minimum_access_level: AccessLevel,
     ) -> Result<(), ApiError> {
         let path = project
             .path
@@ -160,10 +166,9 @@ impl GitHub {
             .await?;
         let permissions = repository.permissions.ok_or(ApiError::Forbidden)?;
         let allowed = match minimum_access_level {
-            30 => permissions.push,
-            40 => permissions.maintain.unwrap_or(false) || permissions.admin,
-            50 => permissions.admin,
-            _ => false,
+            AccessLevel::Developer => permissions.push,
+            AccessLevel::Maintainer => permissions.maintain || permissions.admin,
+            AccessLevel::Owner => permissions.admin,
         };
         if repository.id != project.id || repository.archived || repository.disabled || !allowed {
             return Err(ApiError::Forbidden);

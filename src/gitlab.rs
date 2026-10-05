@@ -1,4 +1,4 @@
-use crate::{authorization::Principal, error::ApiError};
+use crate::{authorization::Principal, error::ApiError, policy::AccessLevel};
 use chrono::{NaiveDate, Utc};
 use keyhoster_sdk::http;
 use reqwest::{Client, StatusCode};
@@ -102,7 +102,7 @@ impl GitLab {
         token: &str,
         user: &Principal,
         project_id: u64,
-        minimum_access_level: u8,
+        minimum_access_level: AccessLevel,
     ) -> Result<(), ApiError> {
         let membership: Membership = self
             .get(
@@ -112,7 +112,7 @@ impl GitLab {
             .await?;
         if membership.id != user.id
             || membership.state != "active"
-            || membership.access_level < minimum_access_level
+            || membership.access_level < u8::from(minimum_access_level)
             || membership
                 .expires_at
                 .is_some_and(|expiry| expiry < Utc::now().date_naive())

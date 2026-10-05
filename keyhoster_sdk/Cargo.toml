@@ -7,6 +7,9 @@ repository = "https://gitlab.com/rymskip/keyhoster"
 readme = "README.md"
 publish = false
 
+[lints]
+workspace = true
+
 [features]
 default = ["client"]
 client = ["dep:axum", "dep:dotenvy", "dep:oauth2", "dep:open", "dep:reqwest", "dep:tempfile", "dep:tokio", "dep:tracing"]

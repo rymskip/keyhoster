@@ -1,9 +1,12 @@
+#![cfg(test)]
+
 mod support;
 
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use keyhoster::policy::{AccessLevel, EnvironmentSet};
 use keyhoster_sdk::{config::LoginConfig, types::Environment};
 use std::sync::atomic::Ordering;
 use support::{fixture, policy};
@@ -112,7 +115,7 @@ async fn authentication_and_membership_failures_never_reach_cosmian() {
 #[tokio::test]
 async fn roles_and_environment_sets_are_checked_independently() {
     let mut policy = policy();
-    policy.projects[0].sets[0].minimum_access_level = 40;
+    policy.projects[0].sets[0].minimum_access_level = AccessLevel::Maintainer;
     let fixture = fixture(policy).await;
     for (role, expected) in [
         (5, StatusCode::FORBIDDEN),
@@ -175,9 +178,6 @@ fn build_policy_rejects_ambiguous_or_underprivileged_mappings() {
     duplicate.projects[1].sets[0].variables[0].object_id =
         duplicate.projects[0].sets[0].variables[0].object_id.clone();
     assert!(duplicate.validate().is_err());
-    let mut invalid_role = valid.clone();
-    invalid_role.projects[0].sets[0].minimum_access_level = 20;
-    assert!(invalid_role.validate().is_err());
     let mut invalid_name = valid.clone();
     invalid_name.projects[0].sets[0].variables[0].name = "PASSWORD\nINJECTED".to_owned();
     assert!(invalid_name.validate().is_err());
@@ -191,6 +191,27 @@ fn build_policy_rejects_ambiguous_or_underprivileged_mappings() {
         panic!("fixture must use GitLab");
     }
     assert!(insecure.validate().is_err());
+}
+
+#[test]
+fn build_policy_rejects_roles_below_developer() {
+    for level in [0, 10, 20, 35, 60] {
+        let set = format!(
+            r#"{{"name":"development","minimum_access_level":{level},"variables":[{{"name":"TOKEN","object_id":"object"}}]}}"#
+        );
+        assert!(serde_json::from_str::<EnvironmentSet>(&set).is_err());
+    }
+    for (level, expected) in [
+        (30, AccessLevel::Developer),
+        (40, AccessLevel::Maintainer),
+        (50, AccessLevel::Owner),
+    ] {
+        assert_eq!(
+            AccessLevel::try_from(level).expect("supported role"),
+            expected
+        );
+        assert_eq!(u8::from(expected), level);
+    }
 }
 
 fn github_policy() -> keyhoster::policy::Policy {
@@ -263,11 +284,11 @@ async fn github_rejects_invalid_app_tokens_scopes_expiry_and_identity() {
 #[tokio::test]
 async fn github_maintain_and_admin_thresholds_are_distinct() {
     for (minimum, role, status) in [
-        (40, 30, StatusCode::FORBIDDEN),
-        (40, 40, StatusCode::OK),
-        (40, 50, StatusCode::OK),
-        (50, 40, StatusCode::FORBIDDEN),
-        (50, 50, StatusCode::OK),
+        (AccessLevel::Maintainer, 30, StatusCode::FORBIDDEN),
+        (AccessLevel::Maintainer, 40, StatusCode::OK),
+        (AccessLevel::Maintainer, 50, StatusCode::OK),
+        (AccessLevel::Owner, 40, StatusCode::FORBIDDEN),
+        (AccessLevel::Owner, 50, StatusCode::OK),
     ] {
         let mut policy = github_policy();
         policy.projects[0].sets[0].minimum_access_level = minimum;
@@ -279,5 +300,26 @@ async fn github_maintain_and_admin_thresholds_are_distinct() {
             .expect("role lock")
             .insert(1, role);
         assert_eq!(request(&fixture, Some("allowed"), 1).await.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn github_without_maintain_field_requires_admin_for_maintainer_sets() {
+    for (role, status) in [(40, StatusCode::FORBIDDEN), (50, StatusCode::OK)] {
+        let mut policy = github_policy();
+        policy.projects[0].sets[0].minimum_access_level = AccessLevel::Maintainer;
+        let fixture = fixture(policy).await;
+        fixture
+            .state
+            .roles
+            .lock()
+            .expect("role lock")
+            .insert(1, role);
+        assert_eq!(
+            request(&fixture, Some("without-maintain"), 1)
+                .await
+                .status(),
+            status
+        );
     }
 }
