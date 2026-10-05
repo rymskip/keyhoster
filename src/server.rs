@@ -1,10 +1,11 @@
-use crate::{authorization::Authorization, cosmian::Cosmian, error::ApiError, policy::Policy};
+use crate::{authorization::Authorization, cosmian::Cosmian, error::ApiError};
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::{HeaderMap, header},
     routing::get,
 };
+use keyhoster_policy::Policy;
 use keyhoster_sdk::types::Environment;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -37,16 +38,9 @@ async fn environment(
         })
         .ok_or(ApiError::Unauthorized)?;
     let user = state.authorization.authenticate(token).await?;
-    let project = state
+    let (project, set) = state
         .policy
-        .projects
-        .iter()
-        .find(|project| project.id == project_id)
-        .ok_or(ApiError::NotFound)?;
-    let set = project
-        .sets
-        .iter()
-        .find(|set| set.name == set_name)
+        .set(project_id, &set_name)
         .ok_or(ApiError::NotFound)?;
     state
         .authorization

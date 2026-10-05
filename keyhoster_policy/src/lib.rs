@@ -1,13 +1,24 @@
 use anyhow::{Context, Result, ensure};
-use keyhoster_sdk::{config::LoginConfig, types::valid_variable_name};
-use serde::{Deserialize, Serialize};
+use keyhoster_sdk::{
+    config::{LoginConfig, Provider},
+    types::valid_variable_name,
+};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::collections::BTreeSet;
 
+/// Policy as written in configuration, before cross-project validation.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Policy {
+pub struct PolicyDefinition {
     pub auth: LoginConfig,
     pub projects: Vec<Project>,
+}
+
+/// A validated policy: unambiguous mappings for the configured provider.
+#[derive(Clone, Serialize)]
+#[serde(into = "PolicyDefinition")]
+pub struct Policy {
+    definition: PolicyDefinition,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -68,18 +79,15 @@ pub struct Variable {
 }
 
 impl Policy {
-    pub fn validate(&self) -> Result<()> {
-        self.auth
-            .validate()
-            .context("validate provider configuration")?;
+    pub fn new(definition: PolicyDefinition) -> Result<Self> {
         ensure!(
-            !self.projects.is_empty(),
+            !definition.projects.is_empty(),
             "policy must host at least one project"
         );
         let mut project_ids = BTreeSet::new();
         let mut object_ids = BTreeSet::new();
-        for project in &self.projects {
-            if matches!(self.auth, LoginConfig::Github { .. }) {
+        for project in &definition.projects {
+            if matches!(definition.auth.provider(), Provider::Github { .. }) {
                 let path = project
                     .path
                     .as_deref()
@@ -127,7 +135,38 @@ impl Policy {
                 }
             }
         }
-        Ok(())
+        Ok(Self { definition })
+    }
+
+    pub fn auth(&self) -> &LoginConfig {
+        &self.definition.auth
+    }
+
+    pub fn projects(&self) -> &[Project] {
+        &self.definition.projects
+    }
+
+    pub fn set(&self, project_id: u64, set_name: &str) -> Option<(&Project, &EnvironmentSet)> {
+        let project = self
+            .definition
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)?;
+        let set = project.sets.iter().find(|set| set.name == set_name)?;
+        Some((project, set))
+    }
+}
+
+impl<'de> Deserialize<'de> for Policy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(PolicyDefinition::deserialize(deserializer)?)
+            .map_err(|cause| D::Error::custom(format_args!("{cause:#}")))
+    }
+}
+
+impl From<Policy> for PolicyDefinition {
+    fn from(policy: Policy) -> Self {
+        policy.definition
     }
 }
 

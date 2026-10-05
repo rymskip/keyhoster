@@ -1,0 +1,14 @@
+[package]
+name = "keyhoster_policy"
+version = "0.1.0"
+edition = "2024"
+description = "Validated Keyhoster hosting policy shared by the server and its build script"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+keyhoster_sdk = { path = "../keyhoster_sdk", version = "0.1.0", default-features = false }
+serde = { version = "1", features = ["derive"] }

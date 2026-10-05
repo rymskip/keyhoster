@@ -20,10 +20,13 @@ use keyhoster::{
     cosmian::Cosmian,
     github::GitHub,
     gitlab::GitLab,
-    policy::{AccessLevel, EnvironmentSet, Policy, Project, Variable},
     server::{AppState, router},
 };
-use keyhoster_sdk::{config::LoginConfig, http};
+use keyhoster_policy::{AccessLevel, EnvironmentSet, Policy, PolicyDefinition, Project, Variable};
+use keyhoster_sdk::{
+    config::{LoginConfig, Provider},
+    http,
+};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -277,13 +280,14 @@ async fn spawn(router: Router) -> (Url, JoinHandle<()>) {
     )
 }
 
-pub fn policy() -> Policy {
-    Policy {
-        auth: LoginConfig::Gitlab {
+pub fn definition() -> PolicyDefinition {
+    PolicyDefinition {
+        auth: LoginConfig::new(Provider::Gitlab {
             base_url: Url::parse("https://gitlab.com/").expect("GitLab URL"),
             client_id: "fixture-client".to_owned(),
             redirect_uri: Url::parse("http://127.0.0.1:8765/callback").expect("redirect URI"),
-        },
+        })
+        .expect("GitLab login configuration"),
         projects: [1, 2]
             .into_iter()
             .map(|id| Project {
@@ -302,7 +306,8 @@ pub fn policy() -> Policy {
     }
 }
 
-pub async fn fixture(policy: Policy) -> Fixture {
+pub async fn fixture(definition: PolicyDefinition) -> Fixture {
+    let policy = Policy::new(definition).expect("fixture policy");
     let state = FixtureState {
         roles: Arc::new(Mutex::new(BTreeMap::from([(1, 30), (2, 20)]))),
         kms_calls: Arc::new(AtomicUsize::new(0)),
@@ -327,13 +332,13 @@ pub async fn fixture(policy: Policy) -> Fixture {
             .with_state(state.clone()),
     )
     .await;
-    let authorization = match &policy.auth {
-        LoginConfig::Gitlab { .. } => Authorization::Gitlab(GitLab::new(
+    let authorization = match policy.auth().provider() {
+        Provider::Gitlab { .. } => Authorization::Gitlab(GitLab::new(
             http::client().expect("GitLab HTTP client"),
             gitlab_url,
             "fixture-client".to_owned(),
         )),
-        LoginConfig::Github { .. } => Authorization::Github(GitHub::new(
+        Provider::Github { .. } => Authorization::Github(GitHub::new(
             http::client().expect("GitHub HTTP client"),
             gitlab_url,
             "fixture-client".to_owned(),

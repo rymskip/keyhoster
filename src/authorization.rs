@@ -1,9 +1,5 @@
-use crate::{
-    error::ApiError,
-    github::GitHub,
-    gitlab::GitLab,
-    policy::{AccessLevel, Project},
-};
+use crate::{error::ApiError, github::GitHub, gitlab::GitLab};
+use keyhoster_policy::{AccessLevel, Project};
 
 pub struct Principal {
     pub id: u64,

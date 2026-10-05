@@ -5,6 +5,10 @@
 !rust-toolchain.toml
 !src/
 !src/**
+!keyhoster_policy/
+!keyhoster_policy/Cargo.toml
+!keyhoster_policy/src/
+!keyhoster_policy/src/**
 !keyhoster_sdk/
 !keyhoster_sdk/Cargo.toml
 !keyhoster_sdk/README.md

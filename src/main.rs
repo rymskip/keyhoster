@@ -9,7 +9,7 @@ use keyhoster::{
     provision,
     server::{AppState, router},
 };
-use keyhoster_sdk::{client::Client, config::LoginConfig, environment_file, http};
+use keyhoster_sdk::{client::Client, config::Provider, environment_file, http};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
 use url::Url;
@@ -94,8 +94,8 @@ async fn main() -> Result<()> {
             github_client_secret,
         } => {
             let http_client = http::client().context("initialize HTTP transport")?;
-            let authorization = match &policy.auth {
-                LoginConfig::Gitlab {
+            let authorization = match policy.auth().provider() {
+                Provider::Gitlab {
                     base_url,
                     client_id,
                     ..
@@ -104,7 +104,7 @@ async fn main() -> Result<()> {
                     base_url.clone(),
                     client_id.clone(),
                 )),
-                LoginConfig::Github {
+                Provider::Github {
                     api_url, client_id, ..
                 } => {
                     let path = github_client_secret
@@ -154,7 +154,7 @@ async fn main() -> Result<()> {
         } => {
             let client = Client::new(server).context("configure Keyhoster SDK")?;
             let token = client
-                .authenticate(&policy.auth)
+                .authenticate(policy.auth())
                 .await
                 .context("authenticate with repository provider")?;
             let environment = client

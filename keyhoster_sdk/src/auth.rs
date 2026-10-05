@@ -16,9 +16,13 @@ use tokio::{
     net::TcpListener,
     sync::{Mutex, oneshot},
 };
+use url::Url;
 use zeroize::Zeroizing;
 
-use crate::{config::LoginConfig, http};
+use crate::{
+    config::{LoginConfig, Provider},
+    http,
+};
 
 type CallbackSender = oneshot::Sender<Result<String, String>>;
 
@@ -61,18 +65,29 @@ async fn callback(
 }
 
 pub async fn login(config: &LoginConfig, http_client: &Client) -> Result<Zeroizing<String>> {
-    config.validate().context("validate login configuration")?;
-    let LoginConfig::Gitlab {
-        base_url,
-        client_id,
-        redirect_uri,
-    } = config
-    else {
-        return github_login(config, http_client)
+    match config.provider() {
+        Provider::Gitlab {
+            base_url,
+            client_id,
+            redirect_uri,
+        } => gitlab_login(base_url, client_id, redirect_uri, http_client)
             .await
-            .context("complete GitHub device login");
-    };
-    let client = BasicClient::new(ClientId::new(client_id.clone()))
+            .context("complete GitLab login"),
+        Provider::Github {
+            web_url, client_id, ..
+        } => github_login(web_url, client_id, http_client)
+            .await
+            .context("complete GitHub device login"),
+    }
+}
+
+async fn gitlab_login(
+    base_url: &Url,
+    client_id: &str,
+    redirect_uri: &Url,
+    http_client: &Client,
+) -> Result<Zeroizing<String>> {
+    let client = BasicClient::new(ClientId::new(client_id.to_owned()))
         .set_auth_uri(AuthUrl::from_url(
             http::endpoint(base_url, "oauth/authorize")
                 .context("locate GitLab authorization endpoint")?,
@@ -143,15 +158,13 @@ pub async fn login(config: &LoginConfig, http_client: &Client) -> Result<Zeroizi
     Ok(Zeroizing::new(token.access_token().secret().clone()))
 }
 
-async fn github_login(config: &LoginConfig, http_client: &Client) -> Result<Zeroizing<String>> {
+async fn github_login(
+    web_url: &Url,
+    client_id: &str,
+    http_client: &Client,
+) -> Result<Zeroizing<String>> {
     use oauth2::{DeviceAuthorizationUrl, StandardDeviceAuthorizationResponse};
-    let LoginConfig::Github {
-        web_url, client_id, ..
-    } = config
-    else {
-        anyhow::bail!("GitHub device login requires GitHub configuration");
-    };
-    let client = BasicClient::new(ClientId::new(client_id.clone()))
+    let client = BasicClient::new(ClientId::new(client_id.to_owned()))
         .set_device_authorization_url(DeviceAuthorizationUrl::from_url(
             http::endpoint(web_url, "login/device/code")
                 .context("locate GitHub device endpoint")?,

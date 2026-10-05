@@ -977,6 +977,7 @@ dependencies = [
  "clap",
  "cosmian_kmip",
  "cosmian_kms_access",
+ "keyhoster_policy",
  "keyhoster_sdk",
  "reqwest 0.12.28",
  "serde",
@@ -989,6 +990,15 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "keyhoster_policy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "keyhoster_sdk",
+ "serde",
 ]
 
 [[package]]

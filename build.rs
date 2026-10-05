@@ -1,7 +1,5 @@
-#[path = "src/policy.rs"]
-mod policy;
-
 use anyhow::{Context, Result};
+use keyhoster_policy::Policy;
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
@@ -16,8 +14,7 @@ fn main() -> Result<()> {
             path.display()
         )
     })?;
-    let policy: policy::Policy = toml::from_str(&source).context("parse build policy")?;
-    policy.validate().context("validate build policy")?;
+    let policy: Policy = toml::from_str(&source).context("parse and validate build policy")?;
     let output = PathBuf::from(std::env::var_os("OUT_DIR").context("locate build output")?);
     std::fs::write(
         output.join("policy.json"),

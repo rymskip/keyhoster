@@ -26,7 +26,7 @@ async fn main() -> Result<()> {
     let reader = connect("keyhoster").context("reader mTLS")?;
     let outsider = connect("outsider").context("outsider mTLS")?;
     let policy = embedded_policy().context("load probe policy")?;
-    let project = policy.projects.first().context("probe project")?;
+    let project = policy.projects().first().context("probe project")?;
     let set = project.sets.first().context("probe set")?;
     let mut source = tempfile::NamedTempFile::new().context("probe environment file")?;
     for variable in &set.variables {

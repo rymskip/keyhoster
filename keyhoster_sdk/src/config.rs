@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use url::Url;
 
-/// Login configuration containing no secret credentials.
+/// Identity provider settings as written in configuration, before validation.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
-pub enum LoginConfig {
+pub enum Provider {
     Gitlab {
         base_url: Url,
         client_id: String,
@@ -18,11 +18,18 @@ pub enum LoginConfig {
     },
 }
 
+/// Validated login configuration containing no secret credentials.
+#[derive(Clone, Serialize)]
+#[serde(into = "Provider")]
+pub struct LoginConfig {
+    provider: Provider,
+}
+
 impl LoginConfig {
     /// Reject unsafe endpoint URLs and unsupported callback shapes.
-    pub fn validate(&self) -> Result<()> {
-        match self {
-            Self::Gitlab {
+    pub fn new(provider: Provider) -> Result<Self> {
+        match &provider {
+            Provider::Gitlab {
                 base_url,
                 client_id,
                 redirect_uri,
@@ -41,7 +48,7 @@ impl LoginConfig {
                     "redirect_uri must be http://127.0.0.1:<port>/callback"
                 );
             }
-            Self::Github {
+            Provider::Github {
                 web_url,
                 api_url,
                 client_id,
@@ -51,7 +58,24 @@ impl LoginConfig {
                 ensure!(!client_id.trim().is_empty(), "missing OAuth client ID");
             }
         }
-        Ok(())
+        Ok(Self { provider })
+    }
+
+    pub fn provider(&self) -> &Provider {
+        &self.provider
+    }
+}
+
+impl<'de> Deserialize<'de> for LoginConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(Provider::deserialize(deserializer)?)
+            .map_err(|cause| D::Error::custom(format_args!("{cause:#}")))
+    }
+}
+
+impl From<LoginConfig> for Provider {
+    fn from(config: LoginConfig) -> Self {
+        config.provider
     }
 }
 

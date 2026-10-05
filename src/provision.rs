@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 
-use crate::{cosmian::Cosmian, policy::Policy};
+use crate::cosmian::Cosmian;
+use keyhoster_policy::Policy;
 use keyhoster_sdk::environment_file;
 
 pub async fn provision(
@@ -16,11 +17,8 @@ pub async fn provision(
         !reader.trim().is_empty() && reader != "*",
         "reader must be a named Cosmian identity"
     );
-    let set = policy
-        .projects
-        .iter()
-        .find(|project| project.id == project_id)
-        .and_then(|project| project.sets.iter().find(|set| set.name == set_name))
+    let (_, set) = policy
+        .set(project_id, set_name)
         .context("project or environment set is not hosted")?;
     let values = environment_file::read(source).context("read provisioning environment")?;
     for variable in &set.variables {

@@ -11,6 +11,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 cosmian_kmip = { version = "5.28.0", default-features = false }
 cosmian_kms_access = "5.28.0"
+keyhoster_policy = { path = "keyhoster_policy", version = "0.1.0" }
 keyhoster_sdk = { path = "keyhoster_sdk", version = "0.1.0" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,8 +26,7 @@ zeroize = { version = "1", features = ["serde"] }
 
 [build-dependencies]
 anyhow = "1"
-keyhoster_sdk = { path = "keyhoster_sdk", version = "0.1.0", default-features = false }
-serde = { version = "1", features = ["derive"] }
+keyhoster_policy = { path = "keyhoster_policy", version = "0.1.0" }
 serde_json = "1"
 toml = "0.9"
 
@@ -40,7 +40,7 @@ strip = true
 workspace = true
 
 [workspace]
-members = ["keyhoster_sdk"]
+members = ["keyhoster_policy", "keyhoster_sdk"]
 resolver = "3"
 
 [workspace.lints.rust]

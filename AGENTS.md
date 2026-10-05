@@ -41,7 +41,7 @@ task afterwards, including when the probe fails.
 
 ## Architecture
 
-Workspace of two crates:
+Workspace of three crates:
 
 - `keyhoster` (root): one binary with three subcommands in `src/main.rs`: `serve`
   (the HTTP service), `pull` (developer CLI, a thin wrapper over the SDK) and
@@ -50,15 +50,18 @@ Workspace of two crates:
   loopback callback, GitHub device flow), the retrieval client, wire types and the
   `.env` merge and atomic write (`environment_file.rs`). Its `client` feature gates
   every network and filesystem dependency. With default features off it exposes only
-  `LoginConfig` and the wire types, which is how `build.rs` consumes it.
+  `LoginConfig` and the wire types, which is how `keyhoster_policy` consumes it.
+- `keyhoster_policy`: the hosting policy, shared by the server and `build.rs`.
 
 ### Compiled policy
 
-`src/policy.rs` is shared between the crate and `build.rs` (included there via
-`#[path]`). At build time the TOML policy is parsed, validated and written to
-`OUT_DIR/policy.json`; `embedded_policy()` in `src/lib.rs` reads and revalidates it at
-runtime. The policy selects the identity provider (`[auth]`, a `LoginConfig` tagged by
-`provider`) and maps project IDs to environment sets, each with a minimum `AccessLevel`
+At build time `build.rs` parses the TOML policy and writes it to
+`OUT_DIR/policy.json`; `embedded_policy()` in `src/lib.rs` reads it back at runtime.
+`Policy` and the SDK's `LoginConfig` are validated wrappers: their only constructors
+are `new` and a `Deserialize` impl that calls it, so an invalid value cannot exist.
+Tests and other callers build the raw `PolicyDefinition` or `Provider` and pass it to
+`new`. The policy selects the identity provider (`[auth]`, tagged by `provider`) and
+maps project IDs to environment sets, each with a minimum `AccessLevel`
 (Developer 30, Maintainer 40 or Owner 50; anything else fails to parse) and
 variable-to-Cosmian-object-ID mappings. Validation rejects duplicate projects, sets and
 variables, and any object ID reused across sets. There is no runtime policy loading:
