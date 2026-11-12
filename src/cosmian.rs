@@ -1,23 +1,32 @@
 use anyhow::{Context, Result, ensure};
 use cosmian_kmip::{
-    kmip_0::kmip_types::SecretDataType,
+    kmip_0::kmip_types::{RevocationReason, RevocationReasonCode, SecretDataType},
     kmip_2_1::{
         KmipOperation,
         kmip_attributes::Attributes,
         kmip_data_structures::{KeyBlock, KeyMaterial, KeyValue},
         kmip_objects::{Object, ObjectType, SecretData},
-        kmip_operations::{Get, GetResponse, Import, ImportResponse},
+        kmip_operations::{
+            Destroy, DestroyResponse, Get, GetAttributes, GetAttributesResponse, GetResponse,
+            Import, ImportResponse, Revoke, RevokeResponse,
+        },
         kmip_types::{KeyFormatType, UniqueIdentifier},
     },
     ttlv::{TTLV, from_ttlv, to_ttlv},
 };
 use cosmian_kms_access::access::{Access, SuccessResponse};
-use reqwest::{Certificate, Client, Identity};
+use reqwest::{Certificate, Client, Identity, StatusCode};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{path::Path, time::Duration};
 use url::Url;
 use zeroize::Zeroizing;
 
 use keyhoster_sdk::http;
+
+enum Reply<Response> {
+    Done(Response),
+    Missing,
+}
 
 #[derive(Clone)]
 pub struct Cosmian {
@@ -60,22 +69,52 @@ impl Cosmian {
         Self::new(client, base).context("configure Cosmian transport")
     }
 
-    pub async fn get(&self, object_id: &str) -> Result<Zeroizing<String>> {
-        let request = to_ttlv(&Get::from(object_id)).context("encode KMIP Get")?;
+    /// Send one KMIP operation; a missing object is a normal outcome, not an error.
+    async fn call<Request: Serialize, Response: DeserializeOwned>(
+        &self,
+        operation: &'static str,
+        request: &Request,
+    ) -> Result<Reply<Response>> {
         let response = self
             .client
             .post(self.endpoint.clone())
-            .json(&request)
+            .json(&to_ttlv(request).with_context(|| format!("encode KMIP {operation}"))?)
             .send()
             .await
-            .context("send Cosmian Get")?;
-        let response = response
-            .error_for_status()
-            .context("Cosmian Get returned an error status")?;
+            .with_context(|| format!("send Cosmian {operation}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            // Error bodies can echo key material, so only the reason prefix is inspected.
+            let body = http::body(response)
+                .await
+                .with_context(|| format!("read Cosmian {operation} error"))?;
+            if status == StatusCode::UNPROCESSABLE_ENTITY
+                && (body.starts_with(b"Object_Not_Found") || body.starts_with(b"Item_Not_Found"))
+            {
+                return Ok(Reply::Missing);
+            }
+            anyhow::bail!("Cosmian {operation} returned HTTP {status}");
+        }
         let ttlv: TTLV = http::json(response)
             .await
-            .context("read Cosmian TTLV response")?;
-        let response: GetResponse = from_ttlv(ttlv).context("decode KMIP GetResponse")?;
+            .with_context(|| format!("read Cosmian {operation} response"))?;
+        from_ttlv(ttlv)
+            .map(Reply::Done)
+            .with_context(|| format!("decode KMIP {operation} response"))
+    }
+
+    pub async fn get(&self, object_id: &str) -> Result<Zeroizing<String>> {
+        self.find(object_id)
+            .await?
+            .with_context(|| format!("Cosmian object {object_id} does not exist"))
+    }
+
+    /// Fetch a SecretData value, or `None` when no object has this ID.
+    pub async fn find(&self, object_id: &str) -> Result<Option<Zeroizing<String>>> {
+        let response: GetResponse = match self.call("Get", &Get::from(object_id)).await? {
+            Reply::Done(response) => response,
+            Reply::Missing => return Ok(None),
+        };
         ensure!(
             response.unique_identifier.to_string() == object_id,
             "Cosmian returned a different object ID"
@@ -89,7 +128,28 @@ impl Cosmian {
             .context("extract SecretData bytes")?;
         let text = std::str::from_utf8(&bytes).context("SecretData is not UTF-8")?;
         ensure!(!text.contains('\0'), "environment variable contains NUL");
-        Ok(Zeroizing::new(text.to_owned()))
+        Ok(Some(Zeroizing::new(text.to_owned())))
+    }
+
+    /// Whether an object exists, without fetching its value.
+    pub async fn exists(&self, object_id: &str) -> Result<bool> {
+        let request = GetAttributes {
+            unique_identifier: Some(UniqueIdentifier::TextString(object_id.to_owned())),
+            attribute_reference: None,
+        };
+        match self
+            .call::<_, GetAttributesResponse>("GetAttributes", &request)
+            .await?
+        {
+            Reply::Done(response) => {
+                ensure!(
+                    response.unique_identifier.to_string() == object_id,
+                    "Cosmian described a different object ID"
+                );
+                Ok(true)
+            }
+            Reply::Missing => Ok(false),
+        }
     }
 
     pub async fn import(&self, object_id: &str, value: &str, reader: &str) -> Result<()> {
@@ -119,22 +179,10 @@ impl Cosmian {
                 },
             }),
         };
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .json(&to_ttlv(&request).context("encode KMIP Import")?)
-            .send()
-            .await
-            .context("send Cosmian Import")?;
-        ensure!(
-            response.status().is_success(),
-            "Cosmian Import returned HTTP {}",
-            response.status()
-        );
-        let ttlv: TTLV = http::json(response)
-            .await
-            .context("read Cosmian Import response")?;
-        let response: ImportResponse = from_ttlv(ttlv).context("decode KMIP ImportResponse")?;
+        let Reply::Done(response) = self.call::<_, ImportResponse>("Import", &request).await?
+        else {
+            anyhow::bail!("Cosmian Import reported a missing object");
+        };
         ensure!(
             response.unique_identifier.to_string() == object_id,
             "Cosmian imported a different object ID"
@@ -162,6 +210,40 @@ impl Cosmian {
             !response.success.is_empty(),
             "Cosmian grant returned no success confirmation"
         );
+        Ok(())
+    }
+
+    /// Revoke and permanently remove an object. An already missing object counts as destroyed.
+    pub async fn destroy(&self, object_id: &str) -> Result<()> {
+        let revoke = Revoke {
+            unique_identifier: Some(UniqueIdentifier::TextString(object_id.to_owned())),
+            revocation_reason: RevocationReason {
+                revocation_reason_code: RevocationReasonCode::CessationOfOperation,
+                revocation_message: None,
+            },
+            compromise_occurrence_date: None,
+            cascade: false,
+        };
+        match self.call::<_, RevokeResponse>("Revoke", &revoke).await? {
+            Reply::Done(response) => ensure!(
+                response.unique_identifier.to_string() == object_id,
+                "Cosmian revoked a different object ID"
+            ),
+            Reply::Missing => return Ok(()),
+        }
+        let destroy = Destroy {
+            unique_identifier: Some(UniqueIdentifier::TextString(object_id.to_owned())),
+            remove: true,
+            cascade: false,
+            expected_object_type: None,
+        };
+        match self.call::<_, DestroyResponse>("Destroy", &destroy).await? {
+            Reply::Done(response) => ensure!(
+                response.unique_identifier.to_string() == object_id,
+                "Cosmian destroyed a different object ID"
+            ),
+            Reply::Missing => {}
+        }
         Ok(())
     }
 }

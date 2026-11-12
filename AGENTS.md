@@ -9,15 +9,11 @@ to change the code.
 The toolchain comes from pixi (Rustup, OpenSSL, Python). Always go through `pixi run`
 so the pinned Rust from `rust-toolchain.toml` and the environment's OpenSSL are used.
 
-Every build of the `keyhoster` crate, including `cargo test` and `cargo clippy`,
-needs a policy file because `build.rs` compiles it into the binary. `policy.toml` is
-gitignored, so set `KEYHOSTER_POLICY` to an example policy in development:
-
 ```sh
-KEYHOSTER_POLICY=policy.example.toml pixi run test      # whole workspace
-KEYHOSTER_POLICY=policy.example.toml pixi run lint      # clippy, -D warnings
+pixi run test      # whole workspace
+pixi run lint      # clippy, -D warnings
 pixi run fmt
-KEYHOSTER_POLICY=policy.example.toml pixi run verify    # fmt check, check, clippy, tests
+pixi run verify    # fmt check, check, clippy, tests
 ```
 
 Strict clippy lints live in `[workspace.lints]` in the root `Cargo.toml` and apply to
@@ -28,11 +24,11 @@ panic-style lints, and only in test code.
 A single test (pixi appends arguments to the task's command):
 
 ```sh
-KEYHOSTER_POLICY=policy.example.toml pixi run test --test authorization <test_name>
+pixi run test --test authorization <test_name>
 ```
 
-The SDK builds without a policy: `pixi run test:sdk`, and
-`pixi run check:sdk:types` checks it with default features off.
+`pixi run test:sdk` tests the SDK alone, and `pixi run check:sdk:types` checks it
+with default features off.
 
 Live Cosmian probe (`examples/cosmian_probe.rs`) against a throwaway container:
 `test:certificates <dir>`, then `test:cosmian:start`, `test:cosmian`,
@@ -41,53 +37,78 @@ task afterwards, including when the probe fails.
 
 ## Architecture
 
-Workspace of three crates:
+Workspace of two crates:
 
-- `keyhoster` (root): one binary with three subcommands in `src/main.rs`: `serve`
-  (the HTTP service), `pull` (developer CLI, a thin wrapper over the SDK) and
-  `provision` (operator import into Cosmian).
+- `keyhoster` (root): one binary in `src/main.rs`. With no subcommand (or `tui`) it
+  opens the terminal UI; `serve` is the HTTP service, `pull` the developer CLI (a thin
+  wrapper over the SDK) and `provision` the operator import into Cosmian. Settings that
+  are fixed for a process (provider, Cosmian identity, reader, policy object ID) come
+  from env-backed clap arguments.
 - `keyhoster_sdk`: the reusable client. OAuth login (`auth.rs`: GitLab PKCE with a
-  loopback callback, GitHub device flow), the retrieval client, wire types and the
-  `.env` merge and atomic write (`environment_file.rs`). Its `client` feature gates
-  every network and filesystem dependency. With default features off it exposes only
-  `LoginConfig` and the wire types, which is how `keyhoster_policy` consumes it.
-- `keyhoster_policy`: the hosting policy, shared by the server and `build.rs`.
+  loopback callback, GitHub device flow), the retrieval client, the `/v1/login`
+  config fetch, wire types and the `.env` merge and atomic write
+  (`environment_file.rs`). Login reports what the user must open through an
+  `on_prompt` callback and stops when a caller-supplied future resolves, so it never
+  writes to the terminal itself. Its `client` feature gates every network and
+  filesystem dependency; with default features off it exposes only `LoginConfig`,
+  `ProviderKind` and the wire types.
 
-### Compiled policy
+### Runtime policy
 
-At build time `build.rs` parses the TOML policy and writes it to
-`OUT_DIR/policy.json`; `embedded_policy()` in `src/lib.rs` reads it back at runtime.
-`Policy` and the SDK's `LoginConfig` are validated wrappers: their only constructors
-are `new` and a `Deserialize` impl that calls it, so an invalid value cannot exist.
-Tests and other callers build the raw `PolicyDefinition` or `Provider` and pass it to
-`new`. The policy selects the identity provider (`[auth]`, tagged by `provider`) and
-maps project IDs to environment sets, each with a minimum `AccessLevel`
-(Developer 30, Maintainer 40 or Owner 50; anything else fails to parse) and
-variable-to-Cosmian-object-ID mappings. Validation rejects duplicate projects, sets and
-variables, and any object ID reused across sets. There is no runtime policy loading:
-changing the policy means rebuilding.
+The policy (`src/policy.rs`) maps project IDs to environment sets, each with a minimum
+`AccessLevel` (Developer 30, Maintainer 40 or Owner 50; anything else fails to parse)
+and variable-to-Cosmian-object-ID mappings. It is stored as JSON in one Cosmian
+SecretData object and read through `PolicyStore` (`src/policy_store.rs`).
+`Policy::new(definition, ProviderKind)` is the only constructor, so an invalid policy
+cannot exist; GitHub deployments additionally require `owner/repository` paths.
+Validation rejects duplicate projects, sets and variables, and any object ID reused
+anywhere, including in `retired_objects`. Empty projects and sets are valid editing
+states; the server treats a set without variables as not hosted.
+
+`PolicyStore::save` takes the revision the edit is based on and refuses with
+`PolicyError::Conflict` if the stored revision moved. Deletes move object IDs into
+`retired_objects` before destroying the objects, and adding a variable reserves its new
+object ID there before importing the value, so an interrupted operation leaves
+something cleanup can finish rather than an orphan. `LoginConfig` is likewise valid by
+construction and is built from env at `serve` startup.
 
 ### Retrieval path
 
-`src/server.rs` exposes `GET /v1/projects/{id}/sets/{name}`. Order matters and is
-security relevant: parse the bearer token, authenticate it with the provider, look up
-the project and set in the policy, authorize current membership or permission, and only
-then fetch each object from Cosmian. `src/authorization.rs` is the provider enum that
+`src/server.rs` exposes `GET /v1/login` (public provider settings) and
+`GET /v1/projects/{id}/sets/{name}`. Order matters and is security relevant: parse the
+bearer token, authenticate it with the provider, load the policy from Cosmian, look up
+the project and set, authorize current membership or permission, and only then fetch
+each value object. `src/authorization.rs` is the provider enum that
 dispatches to `gitlab.rs` or `github.rs`. Nothing is cached: every pull rechecks access.
 GitHub authorization also checks that the repository's numeric ID still matches the
 policy's `owner/repository` path.
 
-`src/cosmian.rs` speaks KMIP 2.1 JSON-TTLV over mTLS using `cosmian_kmip` types
-(Get for retrieval, Import plus an access grant for provisioning). KMIP errors can
-carry key material, so failures are logged with operation context only, and
-`main.rs` caps tracing at `info` for the same reason. Secret values and tokens are
+`src/cosmian.rs` speaks KMIP 2.1 JSON-TTLV over mTLS using `cosmian_kmip` types: Get,
+GetAttributes (existence without the value), Import plus an access grant, and Revoke
+then Destroy with `remove`. Cosmian answers a missing object with HTTP 422 and an
+`Object_Not_Found` or `Item_Not_Found` body; `find`/`exists` turn that into absence and
+destroying a missing object succeeds. KMIP errors can carry key material, so only that
+reason prefix is inspected, failures are logged with operation context only, and
+`main.rs` caps tracing at `info` for the same reason.
+
+### Terminal UI
+
+`src/tui/`: `app.rs` is a state machine whose `handle` turns keys into an optional
+`Effect` (start a `Job` or cancel the running one) without doing I/O, so tests drive it
+directly. `jobs.rs` runs one job at a time on a tokio task and reports `JobEvent`s;
+operator jobs reload the policy and object statuses when they end, whatever the
+outcome. `ui.rs` renders, `form.rs` holds form fields (secrets masked) and the key
+mapping, and `log.rs` routes tracing into the log pane while the alternate screen is
+active. On quit, a running job is cancelled if it can be and awaited before exit. Secret values and tokens are
 held in `Zeroizing` and must never be logged or given a `Debug` impl.
 
 ### Tests
 
 `tests/authorization.rs` drives the real Axum router with `tower::ServiceExt::oneshot`.
 `tests/support/mod.rs` spawns local HTTP fixtures that impersonate the GitLab, GitHub
-and Cosmian KMIP endpoints (using Cosmian's own TTLV codec) and counts KMS calls, so
-tests can assert that a denied request never reached Cosmian. Fixture behavior is
-keyed by the bearer token value. `keyhoster_sdk/tests/environment.rs` covers the
+and Cosmian KMIP endpoints (using Cosmian's own TTLV codec). The KMS fixture serves the
+policy object from `FixtureState::policy` and counts policy and value reads separately,
+so tests can assert that a denied request never read a value. Fixture behavior is
+keyed by the bearer token value. `tests/tui.rs` drives `App` with keys and renders to
+ratatui's `TestBackend`. `keyhoster_sdk/tests/environment.rs` covers the
 `.env` merge and write rules.

@@ -66,6 +66,44 @@ impl LoginConfig {
     }
 }
 
+impl Provider {
+    pub fn kind(&self) -> ProviderKind {
+        match self {
+            Self::Gitlab { .. } => ProviderKind::Gitlab,
+            Self::Github { .. } => ProviderKind::Github,
+        }
+    }
+}
+
+/// Which identity provider a deployment authenticates against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Gitlab,
+    Github,
+}
+
+impl std::str::FromStr for ProviderKind {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "gitlab" => Ok(Self::Gitlab),
+            "github" => Ok(Self::Github),
+            other => anyhow::bail!("unknown provider {other:?}; expected gitlab or github"),
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Gitlab => "gitlab",
+            Self::Github => "github",
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for LoginConfig {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::new(Provider::deserialize(deserializer)?)

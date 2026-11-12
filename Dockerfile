@@ -1,11 +1,8 @@
 FROM rust:1-slim-bookworm AS builder
 WORKDIR /build
-ARG KEYHOSTER_POLICY_FILE=policy.toml
-COPY Cargo.toml Cargo.lock build.rs rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
-COPY keyhoster_policy ./keyhoster_policy
 COPY keyhoster_sdk ./keyhoster_sdk
-COPY ${KEYHOSTER_POLICY_FILE} ./policy.toml
 RUN cargo build --locked --release
 
 FROM debian:bookworm-slim

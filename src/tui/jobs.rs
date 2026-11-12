@@ -1,0 +1,482 @@
+use crate::{
+    policy::{Policy, PolicyDefinition, PolicySeed, Variable},
+    provision,
+    tui::config::OperatorConfig,
+};
+use anyhow::{Context, Result, ensure};
+use keyhoster_sdk::{auth::LoginPrompt, client::Client, environment_file, types::Environment};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use url::Url;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+/// Work the TUI hands to a background task, one at a time.
+pub enum Job {
+    LoadPolicy,
+    Reveal {
+        object_id: String,
+    },
+    /// Save an edited policy; objects it retires are destroyed afterwards.
+    SaveDefinition {
+        definition: PolicyDefinition,
+        expected: Option<u64>,
+        done: String,
+    },
+    AddVariable {
+        definition: PolicyDefinition,
+        expected: Option<u64>,
+        project_id: u64,
+        set: String,
+        name: String,
+        value: Zeroizing<String>,
+    },
+    SetValue {
+        object_id: String,
+        name: String,
+        value: Zeroizing<String>,
+    },
+    Cleanup,
+    ImportSeed {
+        path: PathBuf,
+    },
+    BulkImport {
+        project_id: u64,
+        set: String,
+        source: PathBuf,
+    },
+    Pull(PullRequest),
+    WritePull(PullPreview),
+}
+
+pub struct PullRequest {
+    pub server: Url,
+    pub project_id: u64,
+    pub set: String,
+    pub output: PathBuf,
+    pub template: Option<PathBuf>,
+}
+
+/// A retrieved environment awaiting the user's confirmation to write it.
+pub struct PullPreview {
+    pub environment: Environment,
+    pub changes: Vec<(String, Change)>,
+    pub output: PathBuf,
+    pub template: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    New,
+    Changed,
+    Unchanged,
+}
+
+impl Change {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Changed => "changed",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectStatus {
+    Stored,
+    Missing,
+    Error(String),
+}
+
+pub struct Refresh {
+    pub policy: Option<Policy>,
+    pub statuses: BTreeMap<String, ObjectStatus>,
+}
+
+pub enum JobEvent {
+    Progress(String),
+    LoginPrompt(LoginPrompt),
+    Refreshed(Refresh),
+    Revealed {
+        object_id: String,
+        value: Option<Zeroizing<String>>,
+    },
+    PullReady(PullPreview),
+    Done(String),
+    Failed(String),
+}
+
+impl Job {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::LoadPolicy => "Loading policy",
+            Self::Reveal { .. } => "Fetching value",
+            Self::SaveDefinition { .. } => "Saving policy",
+            Self::AddVariable { .. } => "Adding variable",
+            Self::SetValue { .. } => "Storing value",
+            Self::Cleanup => "Destroying retired objects",
+            Self::ImportSeed { .. } => "Importing policy",
+            Self::BulkImport { .. } => "Importing values",
+            Self::Pull(_) => "Pulling environment",
+            Self::WritePull(_) => "Writing environment",
+        }
+    }
+
+    /// Whether the policy view is reloaded once the job ends, whatever its outcome.
+    fn refreshes(&self) -> bool {
+        match self {
+            Self::LoadPolicy
+            | Self::SaveDefinition { .. }
+            | Self::AddVariable { .. }
+            | Self::SetValue { .. }
+            | Self::Cleanup
+            | Self::ImportSeed { .. }
+            | Self::BulkImport { .. } => true,
+            Self::Reveal { .. } | Self::Pull(_) | Self::WritePull(_) => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Reporter(UnboundedSender<JobEvent>);
+
+impl Reporter {
+    fn send(&self, event: JobEvent) {
+        if self.0.send(event).is_err() {
+            tracing::warn!("TUI stopped listening before a job reported its result");
+        }
+    }
+
+    fn progress(&self, line: impl Into<String>) {
+        self.send(JobEvent::Progress(line.into()));
+    }
+}
+
+pub async fn run(
+    job: Job,
+    operator: Option<OperatorConfig>,
+    events: UnboundedSender<JobEvent>,
+    cancel: oneshot::Receiver<()>,
+) {
+    let reporter = Reporter(events);
+    let refreshes = job.refreshes();
+    match execute(job, operator.as_ref(), &reporter, cancel).await {
+        Ok(Some(message)) => reporter.send(JobEvent::Done(message)),
+        Ok(None) => {}
+        Err(cause) => reporter.send(JobEvent::Failed(format!("{cause:#}"))),
+    }
+    if refreshes && let Some(operator) = &operator {
+        match refresh(operator).await {
+            Ok(refresh) => reporter.send(JobEvent::Refreshed(refresh)),
+            Err(cause) => reporter.send(JobEvent::Failed(format!("{cause:#}"))),
+        }
+    }
+}
+
+fn require(operator: Option<&OperatorConfig>) -> Result<&OperatorConfig> {
+    operator.context("operator access is not configured")
+}
+
+async fn execute(
+    job: Job,
+    operator: Option<&OperatorConfig>,
+    reporter: &Reporter,
+    cancel: oneshot::Receiver<()>,
+) -> Result<Option<String>> {
+    match job {
+        Job::LoadPolicy => {
+            require(operator)?;
+            Ok(None)
+        }
+        Job::Reveal { object_id } => {
+            let value = require(operator)?
+                .store
+                .cosmian()
+                .find(&object_id)
+                .await
+                .context("fetch value")?;
+            reporter.send(JobEvent::Revealed { object_id, value });
+            Ok(None)
+        }
+        Job::SaveDefinition {
+            definition,
+            expected,
+            done,
+        } => {
+            let operator = require(operator)?;
+            let saved = operator
+                .store
+                .save(definition, expected, &operator.reader)
+                .await?;
+            cleanup(operator, saved, reporter).await?;
+            Ok(Some(done))
+        }
+        Job::AddVariable {
+            definition,
+            expected,
+            project_id,
+            set,
+            name,
+            value,
+        } => {
+            let operator = require(operator)?;
+            let saved = add_variable(
+                operator, definition, expected, project_id, &set, &name, &value,
+            )
+            .await?;
+            cleanup(operator, saved, reporter).await?;
+            Ok(Some(format!("Stored {name}")))
+        }
+        Job::SetValue {
+            object_id,
+            name,
+            value,
+        } => {
+            let operator = require(operator)?;
+            operator
+                .store
+                .cosmian()
+                .import(&object_id, &value, &operator.reader)
+                .await
+                .with_context(|| format!("store {name}"))?;
+            Ok(Some(format!("Updated {name}")))
+        }
+        Job::Cleanup => {
+            let operator = require(operator)?;
+            let policy = operator.store.load().await?;
+            cleanup(operator, policy, reporter).await?;
+            Ok(Some("Retired objects destroyed".to_owned()))
+        }
+        Job::ImportSeed { path } => {
+            let operator = require(operator)?;
+            import_seed(operator, &path).await.map(Some)
+        }
+        Job::BulkImport {
+            project_id,
+            set,
+            source,
+        } => {
+            let operator = require(operator)?;
+            let policy = operator.store.load().await?;
+            provision::provision(
+                &policy,
+                operator.store.cosmian(),
+                project_id,
+                &set,
+                &source,
+                &operator.reader,
+                |name| reporter.progress(format!("Imported {name}")),
+            )
+            .await?;
+            Ok(Some(format!(
+                "Imported project {project_id} set {set} from {}",
+                source.display()
+            )))
+        }
+        Job::Pull(request) => {
+            pull(request, reporter, cancel).await?;
+            Ok(None)
+        }
+        Job::WritePull(preview) => {
+            environment_file::write(
+                &preview.output,
+                preview.template.as_deref(),
+                preview.environment,
+            )
+            .context("save project environment")?;
+            Ok(Some(format!(
+                "Environment saved to {}",
+                preview.output.display()
+            )))
+        }
+    }
+}
+
+/// Reserve the new object ID in the policy before the object exists, so an
+/// interrupted add leaves a retired entry for cleanup instead of an orphan.
+async fn add_variable(
+    operator: &OperatorConfig,
+    definition: PolicyDefinition,
+    expected: Option<u64>,
+    project_id: u64,
+    set_name: &str,
+    name: &str,
+    value: &str,
+) -> Result<Policy> {
+    let object_id = format!("keyhoster/{}", Uuid::new_v4());
+    let mut reserved = definition;
+    reserved.retired_objects.push(object_id.clone());
+    let staged = operator
+        .store
+        .save(reserved, expected, &operator.reader)
+        .await?;
+    operator
+        .store
+        .cosmian()
+        .import(&object_id, value, &operator.reader)
+        .await
+        .with_context(|| format!("store {name}"))?;
+    let mut definition = staged.definition().clone();
+    definition
+        .retired_objects
+        .retain(|retired| *retired != object_id);
+    definition
+        .projects
+        .iter_mut()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.sets.iter_mut().find(|set| set.name == set_name))
+        .context("environment set disappeared while adding the variable")?
+        .variables
+        .push(Variable {
+            name: name.to_owned(),
+            object_id,
+        });
+    Ok(operator
+        .store
+        .save(definition, Some(staged.revision()), &operator.reader)
+        .await?)
+}
+
+/// Destroy retired objects and drop the ones that are gone from the policy.
+async fn cleanup(operator: &OperatorConfig, policy: Policy, reporter: &Reporter) -> Result<()> {
+    if policy.retired_objects().is_empty() {
+        return Ok(());
+    }
+    let mut destroyed = BTreeSet::new();
+    let mut failures = Vec::new();
+    for object_id in policy.retired_objects() {
+        match operator.store.cosmian().destroy(object_id).await {
+            Ok(()) => {
+                reporter.progress(format!("Destroyed {object_id}"));
+                destroyed.insert(object_id.clone());
+            }
+            Err(cause) => failures.push(format!("{object_id} ({cause:#})")),
+        }
+    }
+    if !destroyed.is_empty() {
+        let mut definition = policy.definition().clone();
+        definition
+            .retired_objects
+            .retain(|object_id| !destroyed.contains(object_id));
+        operator
+            .store
+            .save(definition, Some(policy.revision()), &operator.reader)
+            .await?;
+    }
+    ensure!(
+        failures.is_empty(),
+        "could not destroy {}; press c to retry",
+        failures.join(", ")
+    );
+    Ok(())
+}
+
+async fn import_seed(operator: &OperatorConfig, path: &std::path::Path) -> Result<String> {
+    ensure!(
+        operator.store.find().await?.is_none(),
+        "a policy already exists in Cosmian; importing only seeds an empty store"
+    );
+    let source = std::fs::read_to_string(path)
+        .with_context(|| format!("read policy file {}", path.display()))?;
+    let seed: PolicySeed = toml::from_str(&source).context("parse policy TOML")?;
+    if let Some(auth) = &seed.auth {
+        ensure!(
+            auth.kind() == operator.store.provider(),
+            "policy was written for {} but KEYHOSTER_PROVIDER is {}",
+            auth.kind(),
+            operator.store.provider()
+        );
+    }
+    let saved = operator
+        .store
+        .save(seed.into_definition(), None, &operator.reader)
+        .await?;
+    let count = saved.projects().len();
+    Ok(format!(
+        "Imported {count} project{} from {}",
+        if count == 1 { "" } else { "s" },
+        path.display()
+    ))
+}
+
+pub async fn refresh(operator: &OperatorConfig) -> Result<Refresh> {
+    let policy = operator.store.find().await?;
+    let mut statuses = BTreeMap::new();
+    let variables = policy
+        .iter()
+        .flat_map(|policy| policy.projects())
+        .flat_map(|project| &project.sets)
+        .flat_map(|set| &set.variables);
+    for variable in variables {
+        let status = match operator.store.cosmian().exists(&variable.object_id).await {
+            Ok(true) => ObjectStatus::Stored,
+            Ok(false) => ObjectStatus::Missing,
+            Err(cause) => ObjectStatus::Error(format!("{cause:#}")),
+        };
+        statuses.insert(variable.object_id.clone(), status);
+    }
+    Ok(Refresh { policy, statuses })
+}
+
+async fn pull(
+    request: PullRequest,
+    reporter: &Reporter,
+    cancel: oneshot::Receiver<()>,
+) -> Result<()> {
+    let client = Client::new(request.server).context("configure Keyhoster client")?;
+    reporter.progress("Fetching login configuration");
+    let login = client.login_config().await?;
+    let prompts = reporter.clone();
+    let token = client
+        .authenticate(
+            &login,
+            move |prompt| {
+                if let Err(cause) = prompt.open_in_browser() {
+                    tracing::warn!(cause = %format!("{cause:#}"), "open the login URL manually");
+                }
+                prompts.send(JobEvent::LoginPrompt(prompt));
+            },
+            async { cancel.await.context("login cancellation channel closed") },
+        )
+        .await?;
+    reporter.progress("Retrieving environment");
+    let environment = client
+        .retrieve(&token, request.project_id, &request.set)
+        .await?;
+    let changes = compare(&environment, &request.output)?;
+    reporter.send(JobEvent::PullReady(PullPreview {
+        environment,
+        changes,
+        output: request.output,
+        template: request.template,
+    }));
+    Ok(())
+}
+
+/// Classify retrieved variables against the existing file, without exposing values.
+pub fn compare(
+    environment: &Environment,
+    output: &std::path::Path,
+) -> Result<Vec<(String, Change)>> {
+    let existing = if output.try_exists().context("check existing environment")? {
+        environment_file::read(output).context("read existing environment")?
+    } else {
+        BTreeMap::new()
+    };
+    Ok(environment
+        .variables
+        .iter()
+        .map(|(name, value)| {
+            let change = match existing.get(name) {
+                None => Change::New,
+                Some(current) if current.as_str() == value.as_str() => Change::Unchanged,
+                Some(_) => Change::Changed,
+            };
+            (name.clone(), change)
+        })
+        .collect())
+}

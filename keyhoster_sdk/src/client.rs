@@ -3,13 +3,13 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{
-    auth,
+    auth::{self, LoginPrompt},
     config::{LoginConfig, validate_https},
     http,
     types::{Environment, valid_variable_name},
 };
 
-/// HTTPS client independent of a server's build-time policy or Cosmian.
+/// HTTPS client that needs only the Keyhoster URL, never Cosmian or the policy.
 #[derive(Clone)]
 pub struct Client {
     base: Url,
@@ -25,9 +25,32 @@ impl Client {
         })
     }
 
+    /// Fetch the server's public identity-provider settings.
+    pub async fn login_config(&self) -> Result<LoginConfig> {
+        let response = self
+            .transport
+            .get(http::endpoint(&self.base, "v1/login").context("construct login URL")?)
+            .send()
+            .await
+            .context("request login configuration")?
+            .error_for_status()
+            .context("Keyhoster refused login configuration")?;
+        http::json(response)
+            .await
+            .context("decode and validate login configuration")
+    }
+
     /// Authenticate through GitLab PKCE or GitHub device authorization.
-    pub async fn authenticate(&self, config: &LoginConfig) -> Result<Zeroizing<String>> {
-        auth::login(config, &self.transport)
+    ///
+    /// `on_prompt` receives what the user must open; login stops with an error
+    /// once `cancelled` resolves.
+    pub async fn authenticate(
+        &self,
+        config: &LoginConfig,
+        on_prompt: impl FnOnce(LoginPrompt) + Send,
+        cancelled: impl Future<Output = Result<()>> + Send,
+    ) -> Result<Zeroizing<String>> {
+        auth::login(config, &self.transport, on_prompt, cancelled)
             .await
             .context("authenticate repository identity")
     }

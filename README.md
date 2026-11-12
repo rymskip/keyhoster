@@ -6,8 +6,8 @@ retrieving that project's configured variables from Cosmian KMS.
 
 ## Authorization
 
-Each deployment selects its identity provider in `[auth]`. Project IDs and stored
-objects are scoped to that provider. The CLI consumes the reusable `keyhoster_sdk`
+Each deployment selects its identity provider with `KEYHOSTER_PROVIDER`. Project IDs and
+stored objects are scoped to that provider. The CLI consumes the reusable `keyhoster_sdk`
 workspace crate for authentication, retrieval, and environment-file writes.
 
 Each environment set belongs to one numeric GitLab project ID. Every retrieval:
@@ -17,7 +17,7 @@ Each environment set belongs to one numeric GitLab project ID. Every retrieval:
 2. Confirms the account is active through `/api/v4/user`.
 3. Reads `/api/v4/projects/:id/members/all/:user_id` with that same token.
 4. Requires active, unexpired membership at the configured minimum role.
-5. Retrieves only the compiled set's Cosmian object IDs.
+5. Reads the current policy from Cosmian and retrieves only that set's object IDs.
 
 Effective membership includes direct, inherited, and invited-group access.
 Developer (`30`) is the minimum supported role; a set can require Maintainer
@@ -36,39 +36,68 @@ GitHub uses a device-enabled OAuth app with expiring tokens. The client requests
 `repo` and `offline_access`. The `repo` scope grants broader repository access
 than GitLab's `read_api`; it is required for this OAuth private-repository flow.
 The application's secret is held only by the server, read from the file named by
-`GITHUB_CLIENT_SECRET_PATH`. It is not part of the SDK or compiled policy.
+`GITHUB_CLIENT_SECRET_PATH`. It is not part of the SDK or the policy.
 
-## Build policy
+## Policy
 
-Pixi supplies Rustup, OpenSSL, and Python. Rust's version and components are
-pinned in `rust-toolchain.toml`, honored by local tasks and the container build.
-Certificate generation uses the environment's OpenSSL configuration and modules.
-Activation creates Rustup proxies inside the environment, so Cargo and rustc do
-not depend on a global installation.
+The policy maps project IDs to environment sets, each with a minimum role and variable
+names mapped to Cosmian object IDs. It contains no secrets and is not compiled in: it is
+stored as one object in Cosmian (`KEYHOSTER_POLICY_OBJECT`, default `keyhoster/policy`)
+and edited with the terminal UI. The server reads it with its reader identity on every
+request, so edits apply to the next pull without a restart or rebuild.
 
-Create `policy.toml` using `policy.example.toml`. Register a **public** GitLab OAuth
-application with `read_api` and the exact loopback redirect URI in the policy.
-PKCE does not require a client secret. Supply the application ID, project IDs,
-environment sets, minimum roles, and object mappings.
+Every save increments the policy's revision, and a save based on an older revision is
+refused, so a stale editor cannot silently overwrite newer edits. Deleting a variable,
+set or project first moves its object IDs to the policy's retired list, then destroys
+the objects and removes them from the list; an interrupted delete is retried from the
+Keys screen. New variables get a fresh `keyhoster/<uuid>` object ID, so renaming a
+variable never moves its value.
 
-For GitHub, use `policy.github.example.toml`, register an OAuth app, and enable
-device authorization and expiring access tokens. Set the web URL, API URL, client
-ID, and each repository's ID and path. No callback listener or application secret
-is needed on the developer's machine for GitHub device login.
+A deployment built before the policy moved to Cosmian can import its `policy.toml`
+once into an empty store from the Keys screen (`i`). The `[auth]` block is ignored, but
+its provider must match `KEYHOSTER_PROVIDER`. `policy.example.toml` and
+`policy.github.example.toml` are seeds in the same format.
 
-```sh
-KEYHOSTER_POLICY=/path/to/policy.toml pixi run build
-```
+Settings fixed for the life of a process come from the environment:
 
-The build validates and embeds the policy. Missing policy, empty mappings,
-duplicate projects or variables, and object IDs shared across environment sets
-fail the build. Values, certificates, and private keys are runtime resources.
-`KEYHOSTER_POLICY` selects any external policy file; its default is `policy.toml`.
-The source contains no consumer-specific policy.
+| Variable | Used by | Meaning |
+| --- | --- | --- |
+| `KEYHOSTER_PROVIDER` | serve, provision, TUI | `gitlab` or `github` |
+| `GITLAB_URL`, `GITLAB_CLIENT_ID`, `GITLAB_REDIRECT_URI` | serve | GitLab OAuth application |
+| `GITHUB_WEB_URL`, `GITHUB_API_URL`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET_PATH` | serve | GitHub OAuth application |
+| `COSMIAN_KMS_URL`, `COSMIAN_CLIENT_CERT_PATH`, `COSMIAN_CLIENT_KEY_PATH`, `COSMIAN_CA_PATH` | serve, provision, TUI | Cosmian mTLS identity |
+| `KEYHOSTER_READER` | provision, TUI | Cosmian identity granted read access to stored objects |
+| `KEYHOSTER_POLICY_OBJECT` | serve, provision, TUI | policy object ID |
+| `KEYHOSTER_URL` | pull, TUI | Keyhoster server |
+| `KEYHOSTER_LISTEN` | serve | listen address |
+
+Register a **public** GitLab OAuth application with `read_api` and the exact loopback
+redirect URI given in `GITLAB_REDIRECT_URI`. PKCE does not require a client secret.
+
+For GitHub, register an OAuth app and enable device authorization and expiring access
+tokens. Each GitHub project in the policy needs the repository's numeric ID and its
+`owner/repository` path. No callback listener or application secret is needed on the
+developer's machine for GitHub device login.
+
+## Terminal UI
+
+Running `keyhoster` without a subcommand (or `keyhoster tui`) opens the terminal UI:
+
+- **Keys**: browse projects, sets and variables with each value's storage status. Add,
+  edit and delete projects, sets and variables, set or replace a value, and reveal one
+  value at a time (hidden again as soon as the selection moves). Needs the operator
+  settings above; without them only Pull is available.
+- **Import .env**: import every variable of a set from a `.env` file.
+- **Pull**: sign in and pull an environment set. The preview lists variable names as
+  new, changed or unchanged before anything is written; values are never displayed.
+
+Values are typed into masked fields and can be pasted. Log output goes to the UI's log
+pane, capped at `info` like the CLI.
 
 ## Pull an environment
 
-Use a binary built with the server's OAuth policy:
+Any build works; the client fetches the server's public login settings from
+`GET /v1/login`:
 
 ```sh
 KEYHOSTER_URL=https://keys.example.com pixi run pull -- \
@@ -90,15 +119,17 @@ Symlink destinations are refused. A failed pull does not rewrite the file.
 
 ## Provision variables
 
-Use an operator's Cosmian certificate, separate from Keyhoster's reader identity:
+Use an operator's Cosmian certificate, separate from Keyhoster's reader identity. The
+terminal UI's Import screen does the same interactively.
 
 ```sh
+KEYHOSTER_PROVIDER=gitlab \
+KEYHOSTER_READER=keyhoster \
 COSMIAN_KMS_URL=https://localhost:9998 \
 COSMIAN_CLIENT_CERT_PATH=/path/to/operator.crt \
 COSMIAN_CLIENT_KEY_PATH=/path/to/operator.key \
 COSMIAN_CA_PATH=/path/to/ca.crt \
-  pixi run provision -- --project 123456 --source /path/to/repository/.env \
-  --reader keyhoster
+  pixi run provision -- --project 123456 --source /path/to/repository/.env
 ```
 
 Only policy-listed variables are imported, one SecretData object per variable.
@@ -109,6 +140,9 @@ fails, the command fails; rerunning repairs any partial provisioning.
 ## Run the server
 
 ```sh
+KEYHOSTER_PROVIDER=gitlab \
+GITLAB_CLIENT_ID=registered-application-id \
+GITLAB_REDIRECT_URI=http://127.0.0.1:8765/callback \
 COSMIAN_KMS_URL=https://kms.example.internal:9998 \
 COSMIAN_CLIENT_CERT_PATH=/path/to/keyhoster.crt \
 COSMIAN_CLIENT_KEY_PATH=/path/to/keyhoster.key \
@@ -117,26 +151,26 @@ COSMIAN_CA_PATH=/path/to/ca.crt \
 ```
 
 Keyhoster listens on `127.0.0.1:8080`; set `KEYHOSTER_LISTEN` for a container.
-`GET /healthz` checks the process. `GET /v1/projects/{id}/sets/{name}` requires
+`GET /healthz` checks the process. `GET /v1/login` returns the provider settings
+clients sign in with (public data only). `GET /v1/projects/{id}/sets/{name}` requires
 `Authorization: Bearer <provider OAuth access token>`. Responses use `no-store`.
-There is no public KMIP proxy or provisioning endpoint. Audit logs record user ID,
-username, project, and set without values or tokens.
+Until a policy is saved, retrievals answer `503`. There is no public KMIP proxy or
+provisioning endpoint. Audit logs record user ID, username, project, and set without
+values or tokens.
 
 ## Coolify deployment
 
-Use `compose.yml` as a Docker Compose resource from the private repository.
-Provide the configured policy in the build context, either as `policy.toml` or
-under `policies/`, and select it using `KEYHOSTER_POLICY_FILE`. Local policies are
-not committed unless deliberately placed under `policies/`.
+Use `compose.yml` as a Docker Compose resource. Set `KEYHOSTER_PROVIDER` and, for
+GitLab, `GITLAB_CLIENT_ID` and `GITLAB_REDIRECT_URI` (plus `GITLAB_URL` for a
+self-managed instance). The image contains no policy; edit it from the terminal UI.
 
 Assign an HTTPS domain to Keyhoster's port `8080`. Cosmian has no published port
 or public domain. Its `/data` volume persists the KMS database and audit log.
 Keyhoster authenticates to it with mTLS; provider authentication happens at Keyhoster.
 
-For GitHub, additionally apply `compose.github.yml`, set
+For GitHub, additionally apply `compose.github.yml`, set `GITHUB_CLIENT_ID` and
 `GITHUB_CLIENT_SECRET_FILE` to a privately stored app-secret file readable by UID
-`65532`, and build with the GitHub policy. The secret is mounted read-only and is
-never passed as a build argument.
+`65532`. The secret is mounted read-only and is never passed as a build argument.
 
 Mount certificates from `KEYHOSTER_CERT_DIR`:
 
@@ -147,23 +181,25 @@ Mount certificates from `KEYHOSTER_CERT_DIR`:
 
 Keyhoster runs as UID/GID `65532`. Its mounted reader key must be readable by
 that identity, for example group-owned by `65532` with mode `0640`. The CA private
-key and operator identity are not mounted into either service. Provision through
+key and operator identity are not mounted into either service. Manage keys through
 an operator-only connection to the internal KMS. Configure the reverse proxy to
 avoid caching environment responses or logging authorization headers.
 
 ## Verification
 
 ```sh
-KEYHOSTER_POLICY=policy.example.toml pixi run verify
+pixi run verify
 ```
 
 Tests drive the actual Axum retrieval route against HTTP GitLab and GitHub fixtures and
 Cosmian-compatible KMIP messages, using Cosmian's official typed codec. They cover
 role checks, cross-project denial, invalid authentication, access changes with
-an existing token, stable GitHub repository identity, upstream failures, and safe
-local file writes. Live provider OAuth requires configured applications.
+an existing token, stable GitHub repository identity, upstream failures, policy edits
+taking effect without a restart, and safe local file writes. TUI tests drive the
+key handling and render to a test terminal to check values stay masked. Live provider
+OAuth requires configured applications.
 
-`pixi run test:sdk` exercises the SDK without a build policy or Cosmian;
+`pixi run test:sdk` exercises the SDK without Cosmian;
 `pixi run check:sdk:types` checks its protocol-only feature configuration.
 See `keyhoster_sdk/README.md` for the library API. Publication is disabled while
 the repository is private.
@@ -175,12 +211,13 @@ exists, then run:
 ```sh
 pixi run test:certificates /tmp/keyhoster-proof-certs
 KEYHOSTER_TEST_CERT_DIR=/tmp/keyhoster-proof-certs pixi run test:cosmian:start
-KEYHOSTER_POLICY=policy.example.toml \
 KEYHOSTER_TEST_CERT_DIR=/tmp/keyhoster-proof-certs pixi run test:cosmian
 KEYHOSTER_TEST_CERT_DIR=/tmp/keyhoster-proof-certs pixi run test:cosmian:stop
 ```
 
-The probe checks provisioning, mTLS retrieval, denial for an ungranted identity,
-duplicate-variable rejection, and replacing a stored value. The container's
-database is ephemeral. Always stop the proof stack after testing, including when
-the probe fails. `KEYHOSTER_TEST_KMS_PORT` overrides the test port `19998`.
+The probe checks policy storage (create, revision conflicts, reader access, outsider
+denial), provisioning, mTLS retrieval, denial for an ungranted identity,
+duplicate-variable rejection, replacing a stored value, and destroying objects
+including retired-object cleanup. The container's database is ephemeral. Always stop
+the proof stack after testing, including when the probe fails.
+`KEYHOSTER_TEST_KMS_PORT` overrides the test port `19998`.

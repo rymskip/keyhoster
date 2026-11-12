@@ -1,9 +1,5 @@
-# Supply this file through KEYHOSTER_POLICY at build time after configuring it.
-[auth]
-provider = "gitlab"
-base_url = "https://gitlab.com/"
-client_id = "replace-with-registered-public-application-id"
-redirect_uri = "http://127.0.0.1:8765/callback"
+# Seed for an empty Keyhoster policy store: import it from the TUI Keys screen (press i).
+# Identity-provider settings come from the server environment, not this file.
 
 [[projects]]
 id = 1

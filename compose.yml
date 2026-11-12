@@ -2,10 +2,14 @@ services:
   keyhoster:
     build:
       context: .
-      args:
-        KEYHOSTER_POLICY_FILE: ${KEYHOSTER_POLICY_FILE:-policy.toml}
     environment:
       KEYHOSTER_LISTEN: 0.0.0.0:8080
+      KEYHOSTER_PROVIDER: ${KEYHOSTER_PROVIDER:?Set gitlab or github}
+      # Passed through only when set; an empty value would count as configured.
+      KEYHOSTER_POLICY_OBJECT:
+      GITLAB_URL:
+      GITLAB_CLIENT_ID:
+      GITLAB_REDIRECT_URI:
       COSMIAN_KMS_URL: https://kms:9998
       COSMIAN_CLIENT_CERT_PATH: /run/keyhoster/client.crt
       COSMIAN_CLIENT_KEY_PATH: /run/keyhoster/client.key

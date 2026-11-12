@@ -64,20 +64,67 @@ async fn callback(
     )
 }
 
-pub async fn login(config: &LoginConfig, http_client: &Client) -> Result<Zeroizing<String>> {
+/// What the user must do in a browser to finish signing in.
+pub enum LoginPrompt {
+    /// Open this GitLab authorization URL; the loopback callback completes login.
+    Browser { url: Url },
+    /// Open the GitHub verification page and enter the code.
+    DeviceCode {
+        verification_uri: Url,
+        user_code: Zeroizing<String>,
+    },
+}
+
+impl LoginPrompt {
+    /// The page the user must visit.
+    pub fn url(&self) -> &Url {
+        match self {
+            Self::Browser { url } => url,
+            Self::DeviceCode {
+                verification_uri, ..
+            } => verification_uri,
+        }
+    }
+
+    /// Launch the system browser without blocking and without writing to the terminal.
+    pub fn open_in_browser(&self) -> Result<()> {
+        open::that_detached(self.url().as_str()).context("launch system browser")
+    }
+}
+
+pub async fn login(
+    config: &LoginConfig,
+    http_client: &Client,
+    on_prompt: impl FnOnce(LoginPrompt) + Send,
+    cancelled: impl Future<Output = Result<()>> + Send,
+) -> Result<Zeroizing<String>> {
     match config.provider() {
         Provider::Gitlab {
             base_url,
             client_id,
             redirect_uri,
-        } => gitlab_login(base_url, client_id, redirect_uri, http_client)
-            .await
-            .context("complete GitLab login"),
+        } => gitlab_login(
+            base_url,
+            client_id,
+            redirect_uri,
+            http_client,
+            on_prompt,
+            cancelled,
+        )
+        .await
+        .context("complete GitLab login"),
         Provider::Github {
             web_url, client_id, ..
-        } => github_login(web_url, client_id, http_client)
+        } => github_login(web_url, client_id, http_client, on_prompt, cancelled)
             .await
             .context("complete GitHub device login"),
+    }
+}
+
+async fn cancellation(cancelled: impl Future<Output = Result<()>>) -> anyhow::Error {
+    match cancelled.await {
+        Ok(()) => anyhow::anyhow!("login cancelled"),
+        Err(cause) => cause.context("wait for login cancellation"),
     }
 }
 
@@ -86,6 +133,8 @@ async fn gitlab_login(
     client_id: &str,
     redirect_uri: &Url,
     http_client: &Client,
+    on_prompt: impl FnOnce(LoginPrompt),
+    cancelled: impl Future<Output = Result<()>>,
 ) -> Result<Zeroizing<String>> {
     let client = BasicClient::new(ClientId::new(client_id.to_owned()))
         .set_auth_uri(AuthUrl::from_url(
@@ -126,19 +175,16 @@ async fn gitlab_login(
             .await
             .context("serve OAuth callback")
     });
-    eprintln!("Sign in with GitLab: {authorization_url}");
-    if let Err(cause) = open::that(authorization_url.as_str()) {
-        tracing::warn!(%cause, "could not open browser; use the printed login URL");
-    }
+    on_prompt(LoginPrompt::Browser {
+        url: authorization_url,
+    });
     let result = tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(300), receiver) => {
             result.context("GitLab login timed out")
                 .and_then(|result| result.context("OAuth callback disconnected"))
                 .and_then(|result| result.map_err(anyhow::Error::msg))
         }
-        result = tokio::signal::ctrl_c() => {
-            result.context("wait for interrupt").and_then(|()| Err(anyhow::anyhow!("login interrupted")))
-        }
+        cause = cancellation(cancelled) => Err(cause),
     };
     shutdown_sender
         .send(())
@@ -162,6 +208,8 @@ async fn github_login(
     web_url: &Url,
     client_id: &str,
     http_client: &Client,
+    on_prompt: impl FnOnce(LoginPrompt),
+    cancelled: impl Future<Output = Result<()>>,
 ) -> Result<Zeroizing<String>> {
     use oauth2::{DeviceAuthorizationUrl, StandardDeviceAuthorizationResponse};
     let client = BasicClient::new(ClientId::new(client_id.to_owned()))
@@ -184,27 +232,20 @@ async fn github_login(
         details.verification_uri().url().scheme() == "https",
         "GitHub returned an insecure verification URL"
     );
-    eprintln!(
-        "Sign in at {} and enter code {}",
-        details.verification_uri().as_str(),
-        details.user_code().secret()
-    );
-    if let Err(cause) = open::that(details.verification_uri().as_str()) {
-        tracing::warn!(%cause, "could not open browser; use the printed verification URL");
-    }
+    on_prompt(LoginPrompt::DeviceCode {
+        verification_uri: details.verification_uri().url().clone(),
+        user_code: Zeroizing::new(details.user_code().secret().clone()),
+    });
     let token = tokio::select! {
         token = client.exchange_device_access_token(&details).request_async(http_client, tokio::time::sleep, None) => token.context("complete GitHub device authorization")?,
-        result = tokio::signal::ctrl_c() => {
-            result.context("wait for interrupt")?;
-            anyhow::bail!("login interrupted");
-        }
+        cause = cancellation(cancelled) => return Err(cause),
     };
     Ok(Zeroizing::new(token.access_token().secret().clone()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CallbackState, callback};
+    use super::{CallbackState, LoginPrompt, callback, gitlab_login};
     use axum::{
         Router,
         body::Body,
@@ -255,5 +296,47 @@ mod tests {
                 .expect("valid code"),
             "valid"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_gitlab_login_reports_prompt_and_releases_callback_port() {
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("probe port")
+            .local_addr()
+            .expect("probe address")
+            .port();
+        let redirect =
+            url::Url::parse(&format!("http://127.0.0.1:{port}/callback")).expect("redirect URI");
+        let base = url::Url::parse("https://gitlab.example/").expect("GitLab URL");
+        let (prompt_sender, prompt_receiver) = oneshot::channel();
+        let Err(error) = gitlab_login(
+            &base,
+            "client",
+            &redirect,
+            &crate::http::client().expect("HTTP client"),
+            move |prompt| {
+                assert!(
+                    prompt_sender.send(prompt).is_ok(),
+                    "prompt receiver dropped"
+                );
+            },
+            async { Ok(()) },
+        )
+        .await
+        else {
+            panic!("cancelled login must fail");
+        };
+        assert!(format!("{error:#}").contains("login cancelled"));
+        let LoginPrompt::Browser { url } = prompt_receiver.await.expect("prompt sent") else {
+            panic!("GitLab prompts with a browser URL");
+        };
+        assert!(
+            url.as_str()
+                .starts_with("https://gitlab.example/oauth/authorize")
+        );
+        tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("callback port released after cancellation");
     }
 }

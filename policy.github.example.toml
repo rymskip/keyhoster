@@ -1,8 +1,5 @@
-[auth]
-provider = "github"
-web_url = "https://github.com/"
-api_url = "https://api.github.com/"
-client_id = "replace-with-device-enabled-oauth-application-id"
+# Seed for an empty Keyhoster policy store: import it from the TUI Keys screen (press i).
+# Identity-provider settings come from the server environment, not this file.
 
 [[projects]]
 id = 1

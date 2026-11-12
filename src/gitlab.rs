@@ -1,6 +1,6 @@
+use crate::policy::AccessLevel;
 use crate::{authorization::Principal, error::ApiError};
 use chrono::{NaiveDate, Utc};
-use keyhoster_policy::AccessLevel;
 use keyhoster_sdk::http;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, de::DeserializeOwned};

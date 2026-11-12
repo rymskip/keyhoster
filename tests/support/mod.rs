@@ -11,7 +11,7 @@ use cosmian_kmip::{
         kmip_data_structures::{KeyBlock, KeyMaterial, KeyValue},
         kmip_objects::{Object, ObjectType, SecretData},
         kmip_operations::{Get, GetResponse},
-        kmip_types::KeyFormatType,
+        kmip_types::{KeyFormatType, UniqueIdentifier},
     },
     ttlv::{TTLV, from_ttlv, to_ttlv},
 };
@@ -20,11 +20,12 @@ use keyhoster::{
     cosmian::Cosmian,
     github::GitHub,
     gitlab::GitLab,
+    policy::{AccessLevel, EnvironmentSet, PolicyDefinition, Project, Variable},
+    policy_store::{DEFAULT_POLICY_OBJECT, PolicyStore},
     server::{AppState, router},
 };
-use keyhoster_policy::{AccessLevel, EnvironmentSet, Policy, PolicyDefinition, Project, Variable};
 use keyhoster_sdk::{
-    config::{LoginConfig, Provider},
+    config::{LoginConfig, Provider, ProviderKind},
     http,
 };
 use std::{
@@ -41,7 +42,17 @@ use zeroize::Zeroizing;
 #[derive(Clone)]
 pub struct FixtureState {
     pub roles: Arc<Mutex<BTreeMap<u64, u8>>>,
-    pub kms_calls: Arc<AtomicUsize>,
+    /// The stored policy object's JSON, or `None` when it has not been provisioned.
+    pub policy: Arc<Mutex<Option<String>>>,
+    pub policy_gets: Arc<AtomicUsize>,
+    pub value_gets: Arc<AtomicUsize>,
+}
+
+impl FixtureState {
+    pub fn store_policy(&self, definition: &PolicyDefinition) {
+        *self.policy.lock().expect("policy lock") =
+            Some(serde_json::to_string(definition).expect("encode fixture policy"));
+    }
 }
 
 pub struct Fixture {
@@ -234,15 +245,7 @@ async fn membership(
         .into_response()
 }
 
-async fn kms(State(state): State<FixtureState>, Json(request): Json<TTLV>) -> Response {
-    state.kms_calls.fetch_add(1, Ordering::SeqCst);
-    let request: Get = from_ttlv(request).expect("decode real KMIP Get");
-    let Some(unique_identifier) = request.unique_identifier else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    if unique_identifier.to_string().ends_with("MISSING") {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+fn secret_data(unique_identifier: UniqueIdentifier, bytes: Vec<u8>) -> Response {
     let response = GetResponse {
         object_type: ObjectType::SecretData,
         unique_identifier,
@@ -251,9 +254,7 @@ async fn kms(State(state): State<FixtureState>, Json(request): Json<TTLV>) -> Re
             key_block: KeyBlock {
                 key_format_type: KeyFormatType::Raw,
                 key_value: Some(KeyValue::Structure {
-                    key_material: KeyMaterial::ByteString(Zeroizing::new(
-                        b"fixture-secret".to_vec(),
-                    )),
+                    key_material: KeyMaterial::ByteString(Zeroizing::new(bytes)),
                     attributes: None,
                 }),
                 key_compression_type: None,
@@ -264,6 +265,35 @@ async fn kms(State(state): State<FixtureState>, Json(request): Json<TTLV>) -> Re
         }),
     };
     Json(to_ttlv(&response).expect("encode real KMIP GetResponse")).into_response()
+}
+
+/// Cosmian answers a missing object with HTTP 422 and an `Object_Not_Found` reason.
+fn not_found(unique_identifier: &UniqueIdentifier) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!("Object_Not_Found: object not found for identifier {unique_identifier}"),
+    )
+        .into_response()
+}
+
+async fn kms(State(state): State<FixtureState>, Json(request): Json<TTLV>) -> Response {
+    let request: Get = from_ttlv(request).expect("decode real KMIP Get");
+    let Some(unique_identifier) = request.unique_identifier else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if unique_identifier.to_string() == DEFAULT_POLICY_OBJECT {
+        state.policy_gets.fetch_add(1, Ordering::SeqCst);
+        let stored = state.policy.lock().expect("policy lock").clone();
+        return match stored {
+            Some(policy) => secret_data(unique_identifier, policy.into_bytes()),
+            None => not_found(&unique_identifier),
+        };
+    }
+    state.value_gets.fetch_add(1, Ordering::SeqCst);
+    if unique_identifier.to_string().ends_with("MISSING") {
+        return not_found(&unique_identifier);
+    }
+    secret_data(unique_identifier, b"fixture-secret".to_vec())
 }
 
 async fn spawn(router: Router) -> (Url, JoinHandle<()>) {
@@ -282,12 +312,7 @@ async fn spawn(router: Router) -> (Url, JoinHandle<()>) {
 
 pub fn definition() -> PolicyDefinition {
     PolicyDefinition {
-        auth: LoginConfig::new(Provider::Gitlab {
-            base_url: Url::parse("https://gitlab.com/").expect("GitLab URL"),
-            client_id: "fixture-client".to_owned(),
-            redirect_uri: Url::parse("http://127.0.0.1:8765/callback").expect("redirect URI"),
-        })
-        .expect("GitLab login configuration"),
+        revision: 1,
         projects: [1, 2]
             .into_iter()
             .map(|id| Project {
@@ -303,15 +328,36 @@ pub fn definition() -> PolicyDefinition {
                 }],
             })
             .collect(),
+        retired_objects: Vec::new(),
     }
 }
 
-pub async fn fixture(definition: PolicyDefinition) -> Fixture {
-    let policy = Policy::new(definition).expect("fixture policy");
+pub fn login(provider: ProviderKind) -> LoginConfig {
+    LoginConfig::new(match provider {
+        ProviderKind::Gitlab => Provider::Gitlab {
+            base_url: Url::parse("https://gitlab.com/").expect("GitLab URL"),
+            client_id: "fixture-client".to_owned(),
+            redirect_uri: Url::parse("http://127.0.0.1:8765/callback").expect("redirect URI"),
+        },
+        ProviderKind::Github => Provider::Github {
+            web_url: Url::parse("https://github.com/").expect("GitHub web URL"),
+            api_url: Url::parse("https://api.github.com/").expect("GitHub API URL"),
+            client_id: "fixture-client".to_owned(),
+        },
+    })
+    .expect("fixture login configuration")
+}
+
+pub async fn fixture(definition: Option<PolicyDefinition>, provider: ProviderKind) -> Fixture {
     let state = FixtureState {
         roles: Arc::new(Mutex::new(BTreeMap::from([(1, 30), (2, 20)]))),
-        kms_calls: Arc::new(AtomicUsize::new(0)),
+        policy: Arc::new(Mutex::new(None)),
+        policy_gets: Arc::new(AtomicUsize::new(0)),
+        value_gets: Arc::new(AtomicUsize::new(0)),
     };
+    if let Some(definition) = &definition {
+        state.store_policy(definition);
+    }
     let (gitlab_url, gitlab_task) = spawn(
         Router::new()
             .route("/oauth/token/info", get(token_info))
@@ -332,24 +378,25 @@ pub async fn fixture(definition: PolicyDefinition) -> Fixture {
             .with_state(state.clone()),
     )
     .await;
-    let authorization = match policy.auth().provider() {
-        Provider::Gitlab { .. } => Authorization::Gitlab(GitLab::new(
+    let authorization = match provider {
+        ProviderKind::Gitlab => Authorization::Gitlab(GitLab::new(
             http::client().expect("GitLab HTTP client"),
             gitlab_url,
             "fixture-client".to_owned(),
         )),
-        Provider::Github { .. } => Authorization::Github(GitHub::new(
+        ProviderKind::Github => Authorization::Github(GitHub::new(
             http::client().expect("GitHub HTTP client"),
             gitlab_url,
             "fixture-client".to_owned(),
             Zeroizing::new("fixture-secret".to_owned()),
         )),
     };
+    let cosmian = Cosmian::new(http::client().expect("Cosmian HTTP client"), &kms_url)
+        .expect("Cosmian fixture");
     let router = router(AppState {
+        login: login(provider),
+        policy: PolicyStore::new(cosmian, DEFAULT_POLICY_OBJECT.to_owned(), provider),
         authorization,
-        cosmian: Cosmian::new(http::client().expect("Cosmian HTTP client"), &kms_url)
-            .expect("Cosmian fixture"),
-        policy: Arc::new(policy),
     });
     Fixture {
         router,
