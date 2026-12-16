@@ -19,6 +19,12 @@ services:
       - ${KEYHOSTER_CERT_DIR:-./certs}/ca.crt:/run/keyhoster/ca.crt:ro
     expose:
       - "8080"
+    healthcheck:
+      test: ["CMD", "keyhoster", "health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     depends_on:
       - kms
     restart: unless-stopped
