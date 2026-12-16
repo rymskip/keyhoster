@@ -2,6 +2,10 @@
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
+!pixi.toml
+!pixi.lock
+!scripts/
+!scripts/activate-rust.sh
 !src/
 !src/**
 !keyhoster_sdk/
