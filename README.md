@@ -69,6 +69,7 @@ Settings fixed for the life of a process come from the environment:
 | `KEYHOSTER_READER` | provision, TUI | Cosmian identity granted read access to stored objects |
 | `KEYHOSTER_POLICY_OBJECT` | serve, provision, TUI | policy object ID |
 | `KEYHOSTER_URL` | pull, TUI | Keyhoster server |
+| `LOCAL_COSMIAN_KMS_URL`, `LOCAL_COSMIAN_CLIENT_CERT_PATH`, `LOCAL_COSMIAN_CLIENT_KEY_PATH`, `LOCAL_COSMIAN_CA_PATH` | pull, provision, TUI | your own Cosmian instance, used in place of a `.env` file |
 | `KEYHOSTER_LISTEN` | serve | listen address |
 
 Register a **public** GitLab OAuth application with `read_api` and the exact loopback
@@ -87,9 +88,16 @@ Running `keyhoster` without a subcommand (or `keyhoster tui`) opens the terminal
   edit and delete projects, sets and variables, set or replace a value, and reveal one
   value at a time (hidden again as soon as the selection moves). Needs the operator
   settings above; without them only Pull is available.
-- **Import .env**: import every variable of a set from a `.env` file.
-- **Pull**: sign in and pull an environment set. The preview lists variable names as
-  new, changed or unchanged before anything is written; values are never displayed.
+- **Import**: read a `.env` file or a Cosmian instance, then review what it holds
+  before anything is written. Every variable the source holds is listed as add, replace
+  or unchanged; untick the ones to leave out. Variables the set does not list yet are
+  added to it with new object IDs; listed ones the source lacks are kept.
+- **Pull**: sign in and pull an environment set into a `.env` file or a Cosmian
+  instance. The preview lists variable names as new, changed or unchanged before
+  anything is written; values are never displayed.
+
+The Cosmian fields of both forms start from the `LOCAL_COSMIAN_*` settings. Leave the
+Cosmian URL blank to use the `.env` path instead.
 
 Values are typed into masked fields and can be pasted. Log output goes to the UI's log
 pane, capped at `info` like the CLI.
@@ -117,6 +125,27 @@ replace their named entries. Other local values remain intact. The file is
 written atomically with private permissions; comments and ordering are normalized.
 Symlink destinations are refused. A failed pull does not rewrite the file.
 
+## Cosmian instances as local environments
+
+A project can keep its local values in a Cosmian instance of its own in place of a
+`.env` file: one SecretData object per variable, raw UTF-8 bytes, its unique
+identifier the variable's name. Name the instance with the `LOCAL_COSMIAN_*` settings
+or the `--local-kms-url`, `--local-kms-cert`, `--local-kms-key` and `--local-kms-ca`
+flags; all four or none.
+
+```sh
+LOCAL_COSMIAN_KMS_URL=https://localhost:9998 \
+LOCAL_COSMIAN_CLIENT_CERT_PATH=/path/to/operator.crt \
+LOCAL_COSMIAN_CLIENT_KEY_PATH=/path/to/operator.key \
+LOCAL_COSMIAN_CA_PATH=/path/to/ca.crt \
+KEYHOSTER_URL=https://keys.example.com pixi run pull -- --project 123456
+```
+
+A pull replaces the objects it names and leaves the instance's other objects alone. A
+template only fills a `.env` file, so it cannot be combined with a Cosmian destination.
+Read as a source, the instance yields every SecretData object whose identifier is a
+valid variable name; others, such as Keyhoster's own `keyhoster/…` objects, are skipped.
+
 ## Provision variables
 
 Use an operator's Cosmian certificate, separate from Keyhoster's reader identity. The
@@ -132,10 +161,16 @@ COSMIAN_CA_PATH=/path/to/ca.crt \
   pixi run provision -- --project 123456 --source /path/to/repository/.env
 ```
 
-Only policy-listed variables are imported, one SecretData object per variable.
-All required values are checked before import begins. Imports replace their
-configured object IDs and grant the named reader access. If an import or grant
-fails, the command fails; rerunning repairs any partial provisioning.
+Pass the `LOCAL_COSMIAN_*` settings in place of `--source` to read a Cosmian instance.
+Without `--adopt`, only policy-listed variables are imported and the source must hold
+every one. With it, the source's other variables are added to the set too, and listed
+ones it lacks are kept and named. Values already stored unchanged are not rewritten.
+Each import replaces its object and grants the named reader access.
+
+A new variable's object ID is reserved in the policy before its value is stored, and
+moved into the set once every value is stored, so a failed run leaves nothing
+unaccounted for: its objects are destroyed by the next cleanup. An import reviewed
+against one policy revision is refused if the policy changed before it is applied.
 
 ## Run the server
 
@@ -160,7 +195,10 @@ values or tokens.
 
 ## Coolify deployment
 
-Use `compose.yml` as a Docker Compose resource. Set `KEYHOSTER_PROVIDER` and, for
+Use `compose.yml` as a Docker Compose resource. It runs the published image
+`ghcr.io/rymskip/keyhoster:latest`, built from `main` by `.github/workflows/image.yml`;
+set `KEYHOSTER_IMAGE` to pin another tag (each commit is tagged `sha-<short hash>`).
+Set `KEYHOSTER_PROVIDER` and, for
 GitLab, `GITLAB_CLIENT_ID` and `GITLAB_REDIRECT_URI` (plus `GITLAB_URL` for a
 self-managed instance). The image contains no policy; edit it from the terminal UI.
 
@@ -201,8 +239,8 @@ OAuth requires configured applications.
 
 `pixi run test:sdk` exercises the SDK without Cosmian;
 `pixi run check:sdk:types` checks its protocol-only feature configuration.
-See `keyhoster_sdk/README.md` for the library API. Publication is disabled while
-the repository is private.
+See `keyhoster_sdk/README.md` for the library API. The crates are not published to
+crates.io.
 
 The live Cosmian probe uses a throwaway container with operator, reader, and
 ungranted client identities. Choose a fresh certificate directory whose parent
@@ -217,7 +255,8 @@ KEYHOSTER_TEST_CERT_DIR=/tmp/keyhoster-proof-certs pixi run test:cosmian:stop
 
 The probe checks policy storage (create, revision conflicts, reader access, outsider
 denial), provisioning, mTLS retrieval, denial for an ungranted identity,
-duplicate-variable rejection, replacing a stored value, and destroying objects
+duplicate-variable rejection, replacing a stored value, writing a Cosmian local
+environment, reading it back through `Locate` and adopting it, and destroying objects
 including retired-object cleanup. The container's database is ephemeral. Always stop
 the proof stack after testing, including when the probe fails.
 `KEYHOSTER_TEST_KMS_PORT` overrides the test port `19998`.

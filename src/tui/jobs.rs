@@ -1,10 +1,11 @@
 use crate::{
+    local_environment::{self, Change, LocalTarget},
     policy::{Policy, PolicyDefinition, PolicySeed, Variable},
-    provision,
+    provision::{self, ImportPlan, Scope},
     tui::config::OperatorConfig,
 };
 use anyhow::{Context, Result, ensure};
-use keyhoster_sdk::{auth::LoginPrompt, client::Client, environment_file, types::Environment};
+use keyhoster_sdk::{auth::LoginPrompt, client::Client, types::Environment};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -43,11 +44,13 @@ pub enum Job {
     ImportSeed {
         path: PathBuf,
     },
-    BulkImport {
+    /// Read a source and classify its values against the set; writes nothing.
+    PlanImport {
         project_id: u64,
         set: String,
-        source: PathBuf,
+        source: LocalTarget,
     },
+    ApplyImport(ImportPlan),
     Pull(PullRequest),
     WritePull(PullPreview),
 }
@@ -56,7 +59,7 @@ pub struct PullRequest {
     pub server: Url,
     pub project_id: u64,
     pub set: String,
-    pub output: PathBuf,
+    pub destination: LocalTarget,
     pub template: Option<PathBuf>,
 }
 
@@ -64,25 +67,8 @@ pub struct PullRequest {
 pub struct PullPreview {
     pub environment: Environment,
     pub changes: Vec<(String, Change)>,
-    pub output: PathBuf,
+    pub destination: LocalTarget,
     pub template: Option<PathBuf>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Change {
-    New,
-    Changed,
-    Unchanged,
-}
-
-impl Change {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::New => "new",
-            Self::Changed => "changed",
-            Self::Unchanged => "unchanged",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +92,7 @@ pub enum JobEvent {
         value: Option<Zeroizing<String>>,
     },
     PullReady(PullPreview),
+    ImportReady(ImportPlan),
     Done(String),
     Failed(String),
 }
@@ -120,7 +107,8 @@ impl Job {
             Self::SetValue { .. } => "Storing value",
             Self::Cleanup => "Destroying retired objects",
             Self::ImportSeed { .. } => "Importing policy",
-            Self::BulkImport { .. } => "Importing values",
+            Self::PlanImport { .. } => "Reading the import source",
+            Self::ApplyImport(_) => "Importing values",
             Self::Pull(_) => "Pulling environment",
             Self::WritePull(_) => "Writing environment",
         }
@@ -135,8 +123,10 @@ impl Job {
             | Self::SetValue { .. }
             | Self::Cleanup
             | Self::ImportSeed { .. }
-            | Self::BulkImport { .. } => true,
-            Self::Reveal { .. } | Self::Pull(_) | Self::WritePull(_) => false,
+            | Self::ApplyImport(_) => true,
+            Self::Reveal { .. } | Self::PlanImport { .. } | Self::Pull(_) | Self::WritePull(_) => {
+                false
+            }
         }
     }
 }
@@ -255,42 +245,57 @@ async fn execute(
             let operator = require(operator)?;
             import_seed(operator, &path).await.map(Some)
         }
-        Job::BulkImport {
+        Job::PlanImport {
             project_id,
             set,
             source,
         } => {
             let operator = require(operator)?;
             let policy = operator.store.load().await?;
-            provision::provision(
+            reporter.progress(format!("Reading {source}"));
+            let values = source.open()?.read().await?;
+            let plan = provision::plan(
                 &policy,
                 operator.store.cosmian(),
                 project_id,
                 &set,
-                &source,
-                &operator.reader,
-                |name| reporter.progress(format!("Imported {name}")),
+                source.to_string(),
+                values,
+                Scope::Adopt,
             )
             .await?;
-            Ok(Some(format!(
-                "Imported project {project_id} set {set} from {}",
-                source.display()
-            )))
+            reporter.send(JobEvent::ImportReady(plan));
+            Ok(None)
+        }
+        Job::ApplyImport(plan) => {
+            let operator = require(operator)?;
+            let summary = format!(
+                "Imported {} values into project {} set {} from {}",
+                plan.writes(),
+                plan.project_id,
+                plan.set,
+                plan.source
+            );
+            provision::apply(&operator.store, &operator.reader, plan, |name| {
+                reporter.progress(format!("Imported {name}"));
+            })
+            .await?;
+            Ok(Some(summary))
         }
         Job::Pull(request) => {
             pull(request, reporter, cancel).await?;
             Ok(None)
         }
         Job::WritePull(preview) => {
-            environment_file::write(
-                &preview.output,
-                preview.template.as_deref(),
-                preview.environment,
-            )
-            .context("save project environment")?;
+            preview
+                .destination
+                .open()?
+                .write(preview.template.as_deref(), preview.environment)
+                .await
+                .context("save project environment")?;
             Ok(Some(format!(
                 "Environment saved to {}",
-                preview.output.display()
+                preview.destination
             )))
         }
     }
@@ -447,36 +452,19 @@ async fn pull(
     let environment = client
         .retrieve(&token, request.project_id, &request.set)
         .await?;
-    let changes = compare(&environment, &request.output)?;
+    reporter.progress(format!("Comparing with {}", request.destination));
+    let current = request
+        .destination
+        .open()?
+        .current()
+        .await
+        .context("read the destination's current values")?;
+    let changes = local_environment::compare(&environment, &current);
     reporter.send(JobEvent::PullReady(PullPreview {
         environment,
         changes,
-        output: request.output,
+        destination: request.destination,
         template: request.template,
     }));
     Ok(())
-}
-
-/// Classify retrieved variables against the existing file, without exposing values.
-pub fn compare(
-    environment: &Environment,
-    output: &std::path::Path,
-) -> Result<Vec<(String, Change)>> {
-    let existing = if output.try_exists().context("check existing environment")? {
-        environment_file::read(output).context("read existing environment")?
-    } else {
-        BTreeMap::new()
-    };
-    Ok(environment
-        .variables
-        .iter()
-        .map(|(name, value)| {
-            let change = match existing.get(name) {
-                None => Change::New,
-                Some(current) if current.as_str() == value.as_str() => Change::Unchanged,
-                Some(_) => Change::Changed,
-            };
-            (name.clone(), change)
-        })
-        .collect())
 }

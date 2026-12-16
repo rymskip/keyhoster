@@ -6,13 +6,12 @@ with a local `.env` template and machine-specific values.
 
 The SDK does not depend on Cosmian or the server's policy. It needs only a
 Keyhoster HTTPS URL; the server publishes its login configuration at `/v1/login`.
-Both packages remain private with publication disabled until release is approved.
 
 ## Use
 
 ```toml
 [dependencies]
-keyhoster_sdk = { git = "https://gitlab.com/rymskip/keyhoster.git" }
+keyhoster_sdk = { git = "https://github.com/rymskip/keyhoster.git" }
 ```
 
 ```rust,no_run

@@ -3,6 +3,7 @@ pub mod cosmian;
 pub mod error;
 pub mod github;
 pub mod gitlab;
+pub mod local_environment;
 pub mod policy;
 pub mod policy_store;
 pub mod provision;

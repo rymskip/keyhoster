@@ -2,14 +2,16 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use keyhoster::{
-    cosmian::Cosmian,
+    cosmian::{Cosmian, Endpoint},
+    local_environment::{Change, LocalEnvironment, LocalTarget, compare},
     policy::{AccessLevel, EnvironmentSet, Policy, PolicyDefinition, Project, Variable},
     policy_store::{DEFAULT_POLICY_OBJECT, PolicyStore},
+    provision::{ImportPlan, PlannedValue},
     tui::{
         app::{App, Effect, Pane, PolicyView, Popup, Screen},
         config::{OperatorConfig, TuiConfig},
         form::Key,
-        jobs::{Change, Job, JobEvent, ObjectStatus, PullPreview, Refresh, compare},
+        jobs::{Job, JobEvent, ObjectStatus, PullPreview, Refresh},
         ui,
     },
 };
@@ -35,6 +37,16 @@ fn operator_config() -> TuiConfig {
             ),
             reader: "keyhoster".to_owned(),
         }),
+        local_cosmian: None,
+    }
+}
+
+fn local_cosmian() -> Endpoint {
+    Endpoint {
+        url: Url::parse("https://localhost:9998/").expect("local Cosmian URL"),
+        client_cert: "/certs/operator.crt".into(),
+        client_key: "/certs/operator.key".into(),
+        ca: "/certs/ca.crt".into(),
     }
 }
 
@@ -108,6 +120,7 @@ fn without_operator_settings_the_tui_opens_on_pull_and_names_missing_settings() 
     let mut app = App::new(&TuiConfig {
         server: None,
         operator: Err("Set KEYHOSTER_PROVIDER, COSMIAN_KMS_URL to manage keys.".to_owned()),
+        local_cosmian: None,
     });
     assert_eq!(app.screen, Screen::Pull);
     assert!(app.initial_job().is_none());
@@ -319,30 +332,156 @@ fn renaming_keeps_the_object_id() {
     );
 }
 
+fn review(names: &[(&str, Change)]) -> ImportPlan {
+    ImportPlan {
+        project_id: 1,
+        set: "development".to_owned(),
+        revision: 4,
+        source: "Cosmian at https://localhost:9998/".to_owned(),
+        entries: names
+            .iter()
+            .map(|(name, change)| {
+                PlannedValue::new(
+                    (*name).to_owned(),
+                    *change,
+                    Zeroizing::new(format!("secret of {name}")),
+                )
+            })
+            .collect(),
+        absent: vec!["API_TOKEN".to_owned()],
+    }
+}
+
 #[test]
-fn bulk_import_confirms_the_variables_it_will_replace() {
+fn import_reads_the_source_before_anything_is_written() {
     let mut app = loaded_app();
     app.handle(Key::Tab);
     assert_eq!(app.screen, Screen::Import);
     type_text(&mut app, "1");
     press(&mut app, &[Key::Down, Key::Down, Key::Ctrl('u')]);
     type_text(&mut app, "/tmp/values.env");
-    assert!(app.handle(Key::Enter).is_none());
-    let Some(Popup::Confirm { message, .. }) = &app.popup else {
-        panic!("import asks for confirmation");
-    };
-    assert!(message.contains("DATABASE_PASSWORD, API_TOKEN"));
-    let Some(Effect::Start(Job::BulkImport {
+    let Some(Effect::Start(Job::PlanImport {
         project_id,
         set,
-        source,
-    })) = app.handle(Key::Char('y'))
+        source: LocalTarget::File(source),
+    })) = app.handle(Key::Enter)
     else {
-        panic!("confirming starts the import");
+        panic!("submitting reads the .env source for review");
     };
     assert_eq!(project_id, 1);
     assert_eq!(set, "development");
     assert_eq!(source.to_str(), Some("/tmp/values.env"));
+    assert!(
+        app.popup.is_none(),
+        "reading writes nothing, so nothing is confirmed yet"
+    );
+}
+
+#[test]
+fn import_review_lists_names_lets_variables_be_skipped_and_confirms() {
+    let mut app = loaded_app();
+    app.handle(Key::Tab);
+    app.apply(JobEvent::ImportReady(review(&[
+        ("DATABASE_PASSWORD", Change::Changed),
+        ("SAME_VALUE", Change::Unchanged),
+        ("STRIPE_SECRET_KEY", Change::New),
+        ("MACHINE_ONLY_KEY", Change::New),
+    ])));
+    let rendered = screen(&app);
+    assert!(rendered.contains("STRIPE_SECRET_KEY") && rendered.contains("MACHINE_ONLY_KEY"));
+    assert!(rendered.contains("3 to import") && rendered.contains("API_TOKEN"));
+    assert!(!rendered.contains("secret of"), "values are never shown");
+    press(&mut app, &[Key::Down, Key::Down, Key::Down, Key::Char(' ')]);
+    assert!(screen(&app).contains("2 to import"));
+    assert!(app.handle(Key::Enter).is_none());
+    let Some(Popup::Confirm { message, .. }) = &app.popup else {
+        panic!("importing asks for confirmation");
+    };
+    assert!(message.contains("Import 2 values") && message.contains("1 are added"));
+    app.handle(Key::Char('n'));
+    assert!(app.import_plan.is_some(), "declining returns to the review");
+    app.handle(Key::Enter);
+    let Some(Effect::Start(Job::ApplyImport(plan))) = app.handle(Key::Char('y')) else {
+        panic!("confirming starts the import");
+    };
+    let skipped: Vec<&str> = plan
+        .entries
+        .iter()
+        .filter(|entry| !entry.include)
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(skipped, ["MACHINE_ONLY_KEY"]);
+    assert_eq!(plan.writes(), 2);
+    assert!(app.import_plan.is_none());
+}
+
+#[test]
+fn a_reviewed_import_can_be_discarded_or_toggled_wholesale() {
+    let mut app = loaded_app();
+    app.handle(Key::Tab);
+    app.apply(JobEvent::ImportReady(review(&[
+        ("FIRST", Change::New),
+        ("SECOND", Change::Changed),
+    ])));
+    app.handle(Key::Char('a'));
+    assert_eq!(app.import_plan.as_ref().map(ImportPlan::writes), Some(0));
+    app.handle(Key::Enter);
+    assert!(app.popup.is_none(), "nothing selected, nothing to confirm");
+    app.handle(Key::Char('a'));
+    assert_eq!(app.import_plan.as_ref().map(ImportPlan::writes), Some(2));
+    app.handle(Key::Esc);
+    assert!(app.import_plan.is_none());
+    type_text(&mut app, "2");
+    assert_eq!(app.import_form.value(0), "2", "the form takes keys again");
+}
+
+#[test]
+fn a_configured_local_cosmian_is_the_default_source_and_destination() {
+    let mut config = operator_config();
+    config.local_cosmian = Some(local_cosmian());
+    let mut app = App::new(&config);
+    app.apply(JobEvent::Refreshed(Refresh {
+        policy: Some(Policy::new(definition(), ProviderKind::Gitlab).expect("policy")),
+        statuses: BTreeMap::new(),
+    }));
+    app.handle(Key::Tab);
+    type_text(&mut app, "1");
+    let Some(Effect::Start(Job::PlanImport {
+        source: LocalTarget::Cosmian(endpoint),
+        ..
+    })) = app.handle(Key::Enter)
+    else {
+        panic!("a prefilled Cosmian URL reads from Cosmian");
+    };
+    assert_eq!(endpoint.url.as_str(), "https://localhost:9998/");
+    assert_eq!(endpoint.client_key.to_str(), Some("/certs/operator.key"));
+    app.apply(JobEvent::Failed("stop".to_owned()));
+    app.handle(Key::Esc);
+    app.handle(Key::Tab);
+    assert_eq!(app.screen, Screen::Pull);
+    press(&mut app, &[Key::Down]);
+    type_text(&mut app, "1");
+    press(&mut app, &[Key::Down, Key::Down, Key::Down]);
+    type_text(&mut app, ".env.example");
+    assert!(app.handle(Key::Enter).is_none());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("template only fills a .env file"))
+    );
+    press(&mut app, &[Key::Ctrl('u')]);
+    let Some(Effect::Start(Job::Pull(request))) = app.handle(Key::Enter) else {
+        panic!("the pull writes to the prefilled Cosmian");
+    };
+    assert!(matches!(request.destination, LocalTarget::Cosmian(_)));
+    press(&mut app, &[Key::Down, Key::Ctrl('u')]);
+    let Some(Effect::Start(Job::Pull(request))) = app.handle(Key::Enter) else {
+        panic!("a blank Cosmian URL pulls into the .env file");
+    };
+    let LocalTarget::File(output) = request.destination else {
+        panic!("the .env output");
+    };
+    assert_eq!(output.to_str(), Some(".env"));
 }
 
 #[test]
@@ -374,7 +513,7 @@ fn pull_shows_the_login_prompt_cancels_on_escape_and_previews_names_only() {
             )]),
         },
         changes: vec![("DATABASE_PASSWORD".to_owned(), Change::New)],
-        output: ".env".into(),
+        destination: LocalTarget::File(".env".into()),
         template: None,
     }));
     let rendered = screen(&app);
@@ -402,8 +541,8 @@ fn failures_show_a_dismissable_error_and_ctrl_c_always_quits() {
     assert!(app.should_quit);
 }
 
-#[test]
-fn pull_compare_classifies_without_rewriting_the_file() {
+#[tokio::test]
+async fn pull_compare_classifies_without_rewriting_the_file() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let output = directory.path().join(".env");
     std::fs::write(&output, "SAME=one\nCHANGED=old\nLOCAL=mine\n").expect("existing file");
@@ -416,10 +555,11 @@ fn pull_compare_classifies_without_rewriting_the_file() {
             .map(|(name, value)| (name.to_owned(), Zeroizing::new(value.to_owned())))
             .collect(),
     };
-    let changes: BTreeMap<String, Change> = compare(&environment, &output)
-        .expect("compare")
-        .into_iter()
-        .collect();
+    let current = LocalEnvironment::File(output.clone())
+        .current()
+        .await
+        .expect("read existing file");
+    let changes: BTreeMap<String, Change> = compare(&environment, &current).into_iter().collect();
     assert_eq!(
         changes,
         BTreeMap::from([
@@ -432,6 +572,10 @@ fn pull_compare_classifies_without_rewriting_the_file() {
         std::fs::read_to_string(&output).expect("file"),
         "SAME=one\nCHANGED=old\nLOCAL=mine\n"
     );
-    let fresh = compare(&environment, &directory.path().join("absent.env")).expect("absent");
+    let absent = LocalEnvironment::File(directory.path().join("absent.env"))
+        .current()
+        .await
+        .expect("absent file");
+    let fresh = compare(&environment, &absent);
     assert!(fresh.iter().all(|(_, change)| *change == Change::New));
 }

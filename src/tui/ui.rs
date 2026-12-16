@@ -1,7 +1,10 @@
-use crate::tui::{
-    app::{App, Pane, PolicyView, Popup, Screen, Tone},
-    form::{FieldKind, Form},
-    jobs::{Change, ObjectStatus},
+use crate::{
+    local_environment::Change,
+    tui::{
+        app::{App, Pane, PolicyView, Popup, Screen, Tone},
+        form::{FieldKind, Form},
+        jobs::ObjectStatus,
+    },
 };
 use ratatui::{
     Frame,
@@ -305,36 +308,92 @@ fn render_form_screen(
     remaining
 }
 
+fn change_color(change: Change) -> Color {
+    match change {
+        Change::New => Color::Green,
+        Change::Changed => Color::Yellow,
+        Change::Unchanged => Color::DarkGray,
+    }
+}
+
 fn render_import(frame: &mut Frame, app: &App, area: Rect) {
-    let rest = render_form_screen(
-        frame,
-        &app.import_form,
-        &app.import_progress,
-        "↑↓ fields · Enter review and import · Ctrl-U clear field",
-        area,
-    );
-    let summary = match app.loaded().and_then(|policy| {
-        app.import_form
-            .trimmed(0)
-            .parse::<u64>()
-            .ok()
-            .and_then(|project_id| policy.set(project_id, app.import_form.trimmed(1)))
-    }) {
-        Some((_, set)) => format!(
-            "The source must define: {}",
-            set.variables
-                .iter()
-                .map(|variable| variable.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        None => "Enter a project and set from the policy to see the variables it needs.".to_owned(),
+    let hint = if app.import_plan.is_some() {
+        "↑↓ select · Space include or skip · a all or none · Enter import · Esc discard"
+    } else {
+        "↑↓ fields · Enter read the source and review · a blank Cosmian URL reads the .env file"
     };
-    frame.render_widget(
-        Paragraph::new(summary)
-            .block(block(" Required variables ", false))
-            .wrap(Wrap { trim: true }),
+    let rest = render_form_screen(frame, &app.import_form, &app.import_progress, hint, area);
+    let Some(plan) = &app.import_plan else {
+        let summary = match app.loaded().and_then(|policy| {
+            app.import_form
+                .trimmed(0)
+                .parse::<u64>()
+                .ok()
+                .and_then(|project_id| policy.set(project_id, app.import_form.trimmed(1)))
+        }) {
+            Some((_, set)) if set.variables.is_empty() => {
+                "The set lists no variables yet; every variable the source holds is offered for review.".to_owned()
+            }
+            Some((_, set)) => format!(
+                "The set lists: {}. Every variable the source holds is offered for review; ones the set does not list are added to it.",
+                set.variables
+                    .iter()
+                    .map(|variable| variable.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None => {
+                "Enter a project and set from the policy to see the variables it lists.".to_owned()
+            }
+        };
+        frame.render_widget(
+            Paragraph::new(summary)
+                .block(block(" Set ", false))
+                .wrap(Wrap { trim: true }),
+            rest,
+        );
+        return;
+    };
+    let items: Vec<ListItem> = plan
+        .entries
+        .iter()
+        .map(|entry| {
+            let (mark, label) = match (entry.include, entry.change) {
+                (_, Change::Unchanged) => ("   ", "unchanged"),
+                (true, Change::New) => ("[x]", "add"),
+                (true, Change::Changed) => ("[x]", "replace"),
+                (false, Change::New | Change::Changed) => ("[ ]", "skip"),
+            };
+            let style = if entry.writes() {
+                Style::default().fg(change_color(entry.change))
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            ListItem::new(Line::from(vec![
+                Span::raw(format!("{mark} ")),
+                Span::styled(format!("{label:<10}"), style),
+                Span::raw(entry.name.clone()),
+            ]))
+        })
+        .collect();
+    let title = if plan.absent.is_empty() {
+        format!(" Review {}: {} to import ", plan.source, plan.writes())
+    } else {
+        format!(
+            " Review {}: {} to import · kept, not in the source: {} ",
+            plan.source,
+            plan.writes(),
+            plan.absent.join(", ")
+        )
+    };
+    let mut state = ListState::default().with_selected(Some(app.import_cursor));
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(block(title, true))
+            .highlight_style(highlight())
+            .highlight_symbol("› "),
         rest,
+        &mut state,
     );
 }
 
@@ -353,15 +412,10 @@ fn render_pull(frame: &mut Frame, app: &App, area: Rect) {
         .changes
         .iter()
         .map(|(name, change)| {
-            let color = match change {
-                Change::New => Color::Green,
-                Change::Changed => Color::Yellow,
-                Change::Unchanged => Color::DarkGray,
-            };
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("{:<10}", change.label()),
-                    Style::default().fg(color),
+                    Style::default().fg(change_color(*change)),
                 ),
                 Span::raw(name.clone()),
             ]))
@@ -395,6 +449,14 @@ fn render_help(frame: &mut Frame, area: Rect) {
             "  c  retry destroying retired objects     r  reload     i  import a policy TOML",
         ),
         Line::from(""),
+        heading("Import and Pull"),
+        Line::from(
+            "  A .env file, or a Cosmian instance holding one SecretData object per variable,",
+        ),
+        Line::from(
+            "  its ID the variable's name. Fill the Cosmian URL to use one; leave it blank for the file.",
+        ),
+        Line::from(""),
         heading("Environment"),
         Line::from("  KEYHOSTER_URL                         default server for Pull"),
         Line::from("  KEYHOSTER_PROVIDER                    gitlab or github (operator screens)"),
@@ -405,6 +467,12 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("  KEYHOSTER_READER                      Cosmian identity granted read access"),
         Line::from(
             "  KEYHOSTER_POLICY_OBJECT               policy object ID (default keyhoster/policy)",
+        ),
+        Line::from(
+            "  LOCAL_COSMIAN_KMS_URL, LOCAL_COSMIAN_CLIENT_CERT_PATH, LOCAL_COSMIAN_CLIENT_KEY_PATH,",
+        ),
+        Line::from(
+            "  LOCAL_COSMIAN_CA_PATH                 your own Cosmian, the default import source and pull destination",
         ),
     ];
     frame.render_widget(

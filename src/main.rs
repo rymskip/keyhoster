@@ -2,11 +2,12 @@ use anyhow::{Context, Result};
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use keyhoster::{
     authorization::Authorization,
-    cosmian::Cosmian,
+    cosmian::{Cosmian, Endpoint},
     github::GitHub,
     gitlab::GitLab,
+    local_environment::LocalTarget,
     policy_store::{DEFAULT_POLICY_OBJECT, PolicyStore},
-    provision,
+    provision::{self, Scope},
     server::{AppState, router},
     tui::{
         self,
@@ -17,7 +18,7 @@ use keyhoster::{
 use keyhoster_sdk::{
     client::Client,
     config::{LoginConfig, Provider, ProviderKind},
-    environment_file, http,
+    http,
 };
 use std::{net::SocketAddr, path::PathBuf};
 use tokio::{net::TcpListener, sync::mpsc::unbounded_channel};
@@ -47,7 +48,7 @@ enum Command {
     },
     /// Serve environment retrieval to authenticated developers.
     Serve(Box<ServeArgs>),
-    /// Pull one environment set into a local .env file.
+    /// Pull one environment set into a .env file or your own Cosmian.
     Pull {
         #[arg(long, env = "KEYHOSTER_URL")]
         server: Url,
@@ -55,12 +56,15 @@ enum Command {
         project: u64,
         #[arg(long, default_value = "development")]
         set: String,
-        #[arg(long, default_value = ".env")]
-        output: PathBuf,
+        /// The .env file to write; `.env` unless a local Cosmian is named.
+        #[arg(long)]
+        output: Option<PathBuf>,
         #[arg(long)]
         template: Option<PathBuf>,
+        #[command(flatten)]
+        local: LocalCosmianArgs,
     },
-    /// Import every variable of a set from a .env file into Cosmian.
+    /// Import a set's variables into Keyhoster's Cosmian from a .env file or your own Cosmian.
     Provision {
         #[command(flatten)]
         cosmian: CosmianArgs,
@@ -70,11 +74,65 @@ enum Command {
         project: u64,
         #[arg(long, default_value = "development")]
         set: String,
+        /// The .env file to read, when no local Cosmian is named.
         #[arg(long)]
-        source: PathBuf,
+        source: Option<PathBuf>,
+        #[command(flatten)]
+        local: LocalCosmianArgs,
+        /// Also add the source's variables the set does not list yet.
+        #[arg(long)]
+        adopt: bool,
         #[arg(long, env = "KEYHOSTER_READER")]
         reader: String,
     },
+}
+
+/// The developer's own Cosmian, holding one SecretData object per variable named by it.
+#[derive(ClapArgs)]
+struct LocalCosmianArgs {
+    #[arg(long, env = "LOCAL_COSMIAN_KMS_URL")]
+    local_kms_url: Option<Url>,
+    #[arg(long, env = "LOCAL_COSMIAN_CLIENT_CERT_PATH")]
+    local_kms_cert: Option<PathBuf>,
+    #[arg(long, env = "LOCAL_COSMIAN_CLIENT_KEY_PATH")]
+    local_kms_key: Option<PathBuf>,
+    #[arg(long, env = "LOCAL_COSMIAN_CA_PATH")]
+    local_kms_ca: Option<PathBuf>,
+}
+
+impl LocalCosmianArgs {
+    /// The named instance, `None` when none is, or which settings are missing.
+    fn endpoint(self) -> Result<Option<Endpoint>> {
+        match (
+            self.local_kms_url,
+            self.local_kms_cert,
+            self.local_kms_key,
+            self.local_kms_ca,
+        ) {
+            (None, None, None, None) => Ok(None),
+            (Some(url), Some(client_cert), Some(client_key), Some(ca)) => Ok(Some(Endpoint {
+                url,
+                client_cert,
+                client_key,
+                ca,
+            })),
+            (url, cert, key, ca) => {
+                let missing: Vec<&str> = [
+                    ("LOCAL_COSMIAN_KMS_URL", url.is_none()),
+                    ("LOCAL_COSMIAN_CLIENT_CERT_PATH", cert.is_none()),
+                    ("LOCAL_COSMIAN_CLIENT_KEY_PATH", key.is_none()),
+                    ("LOCAL_COSMIAN_CA_PATH", ca.is_none()),
+                ]
+                .into_iter()
+                .filter_map(|(name, absent)| absent.then_some(name))
+                .collect();
+                anyhow::bail!(
+                    "a local Cosmian needs all four settings; set {}",
+                    missing.join(", ")
+                )
+            }
+        }
+    }
 }
 
 #[derive(ClapArgs)]
@@ -104,9 +162,15 @@ struct CosmianArgs {
 }
 
 impl CosmianArgs {
-    fn connect(&self) -> Result<Cosmian> {
-        Cosmian::mtls(&self.kms_url, &self.client_cert, &self.client_key, &self.ca)
-            .context("initialize Cosmian")
+    fn connect(self) -> Result<Cosmian> {
+        Endpoint {
+            url: self.kms_url,
+            client_cert: self.client_cert,
+            client_key: self.client_key,
+            ca: self.ca,
+        }
+        .connect()
+        .context("initialize Cosmian")
     }
 }
 
@@ -200,10 +264,16 @@ struct OptionalOperatorArgs {
     client_key: Option<PathBuf>,
     #[arg(long, env = "COSMIAN_CA_PATH")]
     ca: Option<PathBuf>,
+    #[command(flatten)]
+    local: LocalCosmianArgs,
 }
 
 impl OptionalOperatorArgs {
     fn into_config(self) -> TuiConfig {
+        let local_cosmian = self.local.endpoint().unwrap_or_else(|cause| {
+            tracing::warn!(cause = %format!("{cause:#}"), "the local Cosmian is not prefilled");
+            None
+        });
         let missing: Vec<&str> = [
             ("KEYHOSTER_PROVIDER", self.provider.is_none()),
             ("KEYHOSTER_READER", self.reader.is_none()),
@@ -242,6 +312,7 @@ impl OptionalOperatorArgs {
         TuiConfig {
             server: self.server,
             operator,
+            local_cosmian,
         }
     }
 }
@@ -341,8 +412,21 @@ async fn main() -> Result<()> {
             set,
             output,
             template,
+            local,
         } => {
             init_terminal_logging();
+            let destination = match (local.endpoint()?, output) {
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("name either --output or a local Cosmian, not both")
+                }
+                (Some(endpoint), None) => {
+                    anyhow::ensure!(template.is_none(), "a template only fills a .env file");
+                    LocalTarget::Cosmian(Box::new(endpoint))
+                }
+                (None, output) => {
+                    LocalTarget::File(output.unwrap_or_else(|| PathBuf::from(".env")))
+                }
+            };
             let client = Client::new(server).context("configure Keyhoster SDK")?;
             let login = client
                 .login_config()
@@ -380,9 +464,12 @@ async fn main() -> Result<()> {
                 .retrieve(&token, project, &set)
                 .await
                 .context("pull project environment")?;
-            environment_file::write(&output, template.as_deref(), environment)
+            destination
+                .open()?
+                .write(template.as_deref(), environment)
+                .await
                 .context("save project environment")?;
-            eprintln!("Environment saved to {}", output.display());
+            eprintln!("Environment saved to {destination}");
         }
         Command::Provision {
             cosmian,
@@ -390,26 +477,51 @@ async fn main() -> Result<()> {
             project,
             set,
             source,
+            local,
+            adopt,
             reader,
         } => {
             init_terminal_logging();
+            let source = match (local.endpoint()?, source) {
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("name either --source or a local Cosmian, not both")
+                }
+                (Some(endpoint), None) => LocalTarget::Cosmian(Box::new(endpoint)),
+                (None, Some(path)) => LocalTarget::File(path),
+                (None, None) => anyhow::bail!("name --source or a local Cosmian to read from"),
+            };
             let store = store.open(
                 cosmian
                     .connect()
                     .context("configure provisioning identity")?,
             );
             let policy = store.load().await.context("load policy from Cosmian")?;
-            provision::provision(
+            let values = source
+                .open()?
+                .read()
+                .await
+                .context("read the provisioning source")?;
+            let plan = provision::plan(
                 &policy,
                 store.cosmian(),
                 project,
                 &set,
-                &source,
-                &reader,
-                |name| eprintln!("Provisioned {name}"),
+                source.to_string(),
+                values,
+                if adopt { Scope::Adopt } else { Scope::Listed },
             )
             .await
+            .context("compare the source with the stored values")?;
+            if !plan.absent.is_empty() {
+                eprintln!("Kept, not in the source: {}", plan.absent.join(", "));
+            }
+            let unchanged = plan.entries.len().saturating_sub(plan.writes());
+            provision::apply(&store, &reader, plan, |name| {
+                eprintln!("Provisioned {name}")
+            })
+            .await
             .context("provision environment variables")?;
+            eprintln!("{unchanged} values were already stored");
         }
     }
     Ok(())

@@ -1,9 +1,12 @@
 use crate::{
+    cosmian::Endpoint,
+    local_environment::{Change, LocalTarget},
     policy::{AccessLevel, EnvironmentSet, Policy, PolicyDefinition, Project, Variable},
+    provision::ImportPlan,
     tui::{
         config::TuiConfig,
         form::{Field, Form, FormInput, Key},
-        jobs::{Change, Job, JobEvent, ObjectStatus, PullPreview, PullRequest, Refresh},
+        jobs::{Job, JobEvent, ObjectStatus, PullPreview, PullRequest, Refresh},
     },
 };
 use crossterm::event::KeyEvent;
@@ -21,6 +24,14 @@ const LOG_LINES: usize = 200;
 const STATUS_TTL: Duration = Duration::from_secs(8);
 const ROLE_LABELS: &[&str] = &["Developer (30)", "Maintainer (40)", "Owner (50)"];
 
+/// The import form's `.env` path field, then its Cosmian URL, certificate, key and CA.
+const IMPORT_FILE: usize = 2;
+const IMPORT_COSMIAN: [usize; 4] = [3, 4, 5, 6];
+/// The pull form's output, template, then its Cosmian URL, certificate, key and CA.
+const PULL_OUTPUT: usize = 3;
+const PULL_TEMPLATE: usize = 4;
+const PULL_COSMIAN: [usize; 4] = [5, 6, 7, 8];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Keys,
@@ -35,7 +46,7 @@ impl Screen {
     pub fn title(self) -> &'static str {
         match self {
             Self::Keys => "Keys",
-            Self::Import => "Import .env",
+            Self::Import => "Import",
             Self::Pull => "Pull",
             Self::Help => "Help",
         }
@@ -107,11 +118,7 @@ pub enum ConfirmAction {
         set: String,
         name: String,
     },
-    BulkImport {
-        project_id: u64,
-        set: String,
-        source: PathBuf,
-    },
+    ApplyImport,
     WritePull,
 }
 
@@ -168,6 +175,9 @@ pub struct App {
     pub revealed: Option<Revealed>,
     pub popup: Option<Popup>,
     pub import_form: Form,
+    /// A read source awaiting review; while it is set the Import screen edits it, not the form.
+    pub import_plan: Option<ImportPlan>,
+    pub import_cursor: usize,
     pub import_progress: Vec<String>,
     pub pull_form: Form,
     pub pull_preview: Option<PullPreview>,
@@ -200,13 +210,18 @@ impl App {
             revealed: None,
             popup: None,
             import_form: Form::new(
-                "Import values from a .env file",
-                vec![
+                "Import values from a .env file or a Cosmian instance",
+                [
                     Field::text("Project ID", ""),
                     Field::text("Set", "development"),
                     Field::text("Source .env", ".env"),
-                ],
+                ]
+                .into_iter()
+                .chain(cosmian_fields(config.local_cosmian.as_ref()))
+                .collect(),
             ),
+            import_plan: None,
+            import_cursor: 0,
             import_progress: Vec::new(),
             pull_form: Form::new(
                 "Pull an environment",
@@ -220,9 +235,12 @@ impl App {
                     ),
                     Field::text("Project ID", ""),
                     Field::text("Set", "development"),
-                    Field::text("Output", ".env"),
+                    Field::text("Output .env", ".env"),
                     Field::text("Template (optional)", ""),
-                ],
+                ]
+                .into_iter()
+                .chain(cosmian_fields(config.local_cosmian.as_ref()))
+                .collect(),
             ),
             pull_preview: None,
             pull_progress: Vec::new(),
@@ -338,7 +356,7 @@ impl App {
                 let message = format!(
                     "Write {} variables to {} ({} new, {} changed, {} unchanged)?",
                     preview.changes.len(),
-                    preview.output.display(),
+                    preview.destination,
                     count(Change::New),
                     count(Change::Changed),
                     count(Change::Unchanged)
@@ -348,6 +366,17 @@ impl App {
                     message,
                     action: ConfirmAction::WritePull,
                 });
+            }
+            JobEvent::ImportReady(plan) => {
+                let message = format!(
+                    "Read {} variables from {}: review them below",
+                    plan.entries.len(),
+                    plan.source
+                );
+                self.import_progress.push(message.clone());
+                self.set_status(message, Tone::Info);
+                self.import_plan = Some(plan);
+                self.import_cursor = 0;
             }
             JobEvent::Done(message) => {
                 self.close_login();
@@ -446,7 +475,7 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         match (&mut self.popup, self.screen) {
             (Some(Popup::Form(form, _)), _) => form.paste(text),
-            (None, Screen::Import) => self.import_form.paste(text),
+            (None, Screen::Import) if self.import_plan.is_none() => self.import_form.paste(text),
             (None, Screen::Pull) => self.pull_form.paste(text),
             (Some(_) | None, _) => {}
         }
@@ -517,6 +546,7 @@ impl App {
             Popup::Confirm { message, action } => match key {
                 Key::Char('y' | 'Y') => self.confirm(action),
                 Key::Char('n' | 'N') | Key::Esc => {
+                    // A declined import goes back to its review; a declined pull is dropped.
                     if matches!(action, ConfirmAction::WritePull) {
                         self.pull_preview = None;
                     }
@@ -1097,17 +1127,17 @@ impl App {
                 retire(&mut definition, [&removed]);
                 Ok((definition, expected, format!("Deleted {name}")))
             }),
-            ConfirmAction::BulkImport {
-                project_id,
-                set,
-                source,
-            } => {
-                self.import_progress.clear();
-                return self.operator_job(Job::BulkImport {
-                    project_id,
-                    set,
-                    source,
-                });
+            ConfirmAction::ApplyImport => {
+                return match self.import_plan.take() {
+                    Some(plan) => {
+                        self.import_progress.clear();
+                        self.operator_job(Job::ApplyImport(plan))
+                    }
+                    None => {
+                        self.set_status("Nothing to import", Tone::Error);
+                        None
+                    }
+                };
             }
             ConfirmAction::WritePull => {
                 return match self.pull_preview.take() {
@@ -1131,25 +1161,25 @@ impl App {
     }
 
     fn import_screen(&mut self, key: Key) -> Option<Effect> {
+        if self.import_plan.is_some() {
+            return self.review_import(key);
+        }
         match self.import_form.handle(key) {
             FormInput::Editing | FormInput::Cancelled => None,
             FormInput::Submitted => {
                 let request = self.import_request();
-                let (project_id, set, source, message) = self.report(request)?;
-                self.popup = Some(Popup::Confirm {
-                    message,
-                    action: ConfirmAction::BulkImport {
-                        project_id,
-                        set,
-                        source,
-                    },
-                });
-                None
+                let (project_id, set, source) = self.report(request)?;
+                self.import_progress.clear();
+                self.operator_job(Job::PlanImport {
+                    project_id,
+                    set,
+                    source,
+                })
             }
         }
     }
 
-    fn import_request(&self) -> Result<(u64, String, PathBuf, String), String> {
+    fn import_request(&self) -> Result<(u64, String, LocalTarget), String> {
         let policy = self.loaded().ok_or_else(|| match &self.policy {
             PolicyView::Unavailable(reason) => reason.clone(),
             PolicyView::Loading
@@ -1159,31 +1189,70 @@ impl App {
         })?;
         let project_id = parse_project_id(self.import_form.trimmed(0))?;
         let set_name = self.import_form.trimmed(1);
-        let (_, set) = policy
+        policy
             .set(project_id, set_name)
             .ok_or_else(|| format!("Project {project_id} has no set {set_name}"))?;
-        if set.variables.is_empty() {
-            return Err(format!("Set {set_name} has no variables yet"));
+        let source = local_target(&self.import_form, IMPORT_FILE, IMPORT_COSMIAN)?;
+        Ok((project_id, set_name.to_owned(), source))
+    }
+
+    /// Keys while a read source is under review: choose what to import, then confirm.
+    fn review_import(&mut self, key: Key) -> Option<Effect> {
+        let plan = self.import_plan.as_mut()?;
+        let count = plan.entries.len();
+        match key {
+            Key::Up | Key::Char('k') => self.import_cursor = self.import_cursor.saturating_sub(1),
+            Key::Down | Key::Char('j') => {
+                self.import_cursor = self
+                    .import_cursor
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            }
+            Key::Char(' ') => {
+                if let Some(entry) = plan.entries.get_mut(self.import_cursor) {
+                    entry.include = !entry.include;
+                }
+            }
+            Key::Char('a') => {
+                let include = !plan.entries.iter().all(|entry| entry.include);
+                for entry in &mut plan.entries {
+                    entry.include = include;
+                }
+            }
+            Key::Esc => {
+                self.import_plan = None;
+                self.set_status("Import discarded", Tone::Info);
+            }
+            Key::Enter => {
+                let writes = plan.writes();
+                if writes == 0 {
+                    self.set_status("Nothing selected differs from what is stored", Tone::Error);
+                    return None;
+                }
+                let added = plan
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.writes() && entry.change == Change::New)
+                    .count();
+                let message = format!(
+                    "Import {writes} values from {} into project {} set {}? {added} are added to the set; existing values are replaced.",
+                    plan.source, plan.project_id, plan.set
+                );
+                self.popup = Some(Popup::Confirm {
+                    message,
+                    action: ConfirmAction::ApplyImport,
+                });
+            }
+            Key::Char(_)
+            | Key::Ctrl(_)
+            | Key::Backspace
+            | Key::Left
+            | Key::Right
+            | Key::Tab
+            | Key::BackTab
+            | Key::Help => {}
         }
-        let source = self.import_form.trimmed(2);
-        if source.is_empty() {
-            return Err("Enter the source .env path".to_owned());
-        }
-        let names: Vec<&str> = set
-            .variables
-            .iter()
-            .map(|variable| variable.name.as_str())
-            .collect();
-        Ok((
-            project_id,
-            set_name.to_owned(),
-            PathBuf::from(source),
-            format!(
-                "Import {} values ({}) into project {project_id} set {set_name} from {source}? Existing values are replaced.",
-                names.len(),
-                names.join(", ")
-            ),
-        ))
+        None
     }
 
     fn pull_screen(&mut self, key: Key) -> Option<Effect> {
@@ -1207,16 +1276,19 @@ impl App {
         if set.is_empty() {
             return Err("Enter a set name".to_owned());
         }
-        let output = self.pull_form.trimmed(3);
-        if output.is_empty() {
-            return Err("Enter an output path".to_owned());
+        let destination = local_target(&self.pull_form, PULL_OUTPUT, PULL_COSMIAN)?;
+        let template = optional(self.pull_form.trimmed(PULL_TEMPLATE)).map(PathBuf::from);
+        if template.is_some() && matches!(destination, LocalTarget::Cosmian(_)) {
+            return Err(
+                "A template only fills a .env file; clear it or the Cosmian URL".to_owned(),
+            );
         }
         Ok(PullRequest {
             server,
             project_id,
             set: set.to_owned(),
-            output: PathBuf::from(output),
-            template: optional(self.pull_form.trimmed(4)).map(PathBuf::from),
+            destination,
+            template,
         })
     }
 }
@@ -1251,6 +1323,48 @@ fn parse_project_id(text: &str) -> Result<u64, String> {
         .ok()
         .filter(|id| *id > 0)
         .ok_or_else(|| "Project ID must be a positive number".to_owned())
+}
+
+/// Form fields naming a Cosmian instance, prefilled from the configured one.
+fn cosmian_fields(defaults: Option<&Endpoint>) -> [Field; 4] {
+    let path = |select: fn(&Endpoint) -> &std::path::Path| {
+        defaults.map_or_else(String::new, |endpoint| {
+            select(endpoint).display().to_string()
+        })
+    };
+    [
+        Field::text(
+            "Cosmian URL (blank: the .env file)",
+            defaults.map_or_else(String::new, |endpoint| endpoint.url.to_string()),
+        ),
+        Field::text("Client certificate", path(|endpoint| &endpoint.client_cert)),
+        Field::text("Client key", path(|endpoint| &endpoint.client_key)),
+        Field::text("CA certificate", path(|endpoint| &endpoint.ca)),
+    ]
+}
+
+/// The Cosmian instance the form names, or its `.env` file when the URL is blank.
+fn local_target(form: &Form, file: usize, cosmian: [usize; 4]) -> Result<LocalTarget, String> {
+    let [url, cert, key, ca] = cosmian.map(|index| form.trimmed(index));
+    if url.is_empty() {
+        let file = form.trimmed(file);
+        if file.is_empty() {
+            return Err("Enter a .env path or a Cosmian URL".to_owned());
+        }
+        return Ok(LocalTarget::File(PathBuf::from(file)));
+    }
+    let url = Url::parse(url).map_err(|cause| format!("Cosmian URL is invalid: {cause}"))?;
+    let path = |value: &str, label: &str| {
+        optional(value)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("Enter the {label} for the Cosmian URL"))
+    };
+    Ok(LocalTarget::Cosmian(Box::new(Endpoint {
+        url,
+        client_cert: path(cert, "client certificate")?,
+        client_key: path(key, "client key")?,
+        ca: path(ca, "CA certificate")?,
+    })))
 }
 
 fn optional(text: &str) -> Option<String> {

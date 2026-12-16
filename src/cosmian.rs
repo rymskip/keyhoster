@@ -8,7 +8,7 @@ use cosmian_kmip::{
         kmip_objects::{Object, ObjectType, SecretData},
         kmip_operations::{
             Destroy, DestroyResponse, Get, GetAttributes, GetAttributesResponse, GetResponse,
-            Import, ImportResponse, Revoke, RevokeResponse,
+            Import, ImportResponse, Locate, LocateResponse, Revoke, RevokeResponse,
         },
         kmip_types::{KeyFormatType, UniqueIdentifier},
     },
@@ -17,11 +17,33 @@ use cosmian_kmip::{
 use cosmian_kms_access::access::{Access, SuccessResponse};
 use reqwest::{Certificate, Client, Identity, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use url::Url;
 use zeroize::Zeroizing;
 
 use keyhoster_sdk::http;
+
+/// How many object IDs one `Locate` asks for.
+const LOCATE_PAGE: i32 = 500;
+
+/// A Cosmian instance and the mTLS identity that reaches it.
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    pub url: Url,
+    pub client_cert: PathBuf,
+    pub client_key: PathBuf,
+    pub ca: PathBuf,
+}
+
+impl Endpoint {
+    pub fn connect(&self) -> Result<Cosmian> {
+        Cosmian::mtls(&self.url, &self.client_cert, &self.client_key, &self.ca)
+    }
+}
 
 enum Reply<Response> {
     Done(Response),
@@ -152,7 +174,47 @@ impl Cosmian {
         }
     }
 
+    /// The IDs of every SecretData object this identity owns or was granted.
+    pub async fn secret_ids(&self) -> Result<BTreeSet<String>> {
+        let page_size = usize::try_from(LOCATE_PAGE).context("Locate page size")?;
+        let mut ids = BTreeSet::new();
+        loop {
+            let offset = i32::try_from(ids.len()).context("too many objects to page through")?;
+            let request = Locate {
+                maximum_items: Some(LOCATE_PAGE),
+                offset_items: (offset > 0).then_some(offset),
+                attributes: Attributes {
+                    object_type: Some(ObjectType::SecretData),
+                    ..Attributes::default()
+                },
+                ..Locate::default()
+            };
+            let Reply::Done(response) = self.call::<_, LocateResponse>("Locate", &request).await?
+            else {
+                anyhow::bail!("Cosmian Locate reported a missing object");
+            };
+            let page = response.unique_identifier.unwrap_or_default();
+            let count = page.len();
+            for id in page {
+                ensure!(
+                    ids.insert(id.to_string()),
+                    "Cosmian returned an object twice while paging through Locate"
+                );
+            }
+            if count < page_size {
+                return Ok(ids);
+            }
+        }
+    }
+
+    /// Store a value under `object_id` and let `reader` read it.
     pub async fn import(&self, object_id: &str, value: &str, reader: &str) -> Result<()> {
+        self.store(object_id, value).await?;
+        self.grant(object_id, reader).await
+    }
+
+    /// Store a value under `object_id`, replacing any object already there.
+    pub async fn store(&self, object_id: &str, value: &str) -> Result<()> {
         let request = Import {
             unique_identifier: UniqueIdentifier::TextString(object_id.to_owned()),
             object_type: ObjectType::SecretData,
@@ -187,6 +249,11 @@ impl Cosmian {
             response.unique_identifier.to_string() == object_id,
             "Cosmian imported a different object ID"
         );
+        Ok(())
+    }
+
+    /// Let `reader` read `object_id`.
+    pub async fn grant(&self, object_id: &str, reader: &str) -> Result<()> {
         let response = self
             .client
             .post(self.grant_endpoint.clone())

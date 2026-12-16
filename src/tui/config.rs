@@ -1,4 +1,4 @@
-use crate::policy_store::PolicyStore;
+use crate::{cosmian::Endpoint, policy_store::PolicyStore};
 use url::Url;
 
 /// What the operator screens need: the policy store and the reader to grant.
@@ -14,4 +14,6 @@ pub struct TuiConfig {
     pub server: Option<Url>,
     /// Operator access, or why it is unavailable.
     pub operator: Result<OperatorConfig, String>,
+    /// The developer's own Cosmian, prefilled as the import source and pull destination.
+    pub local_cosmian: Option<Endpoint>,
 }

@@ -1,14 +1,39 @@
 use anyhow::{Context, Result, ensure};
 use keyhoster::{
-    cosmian::Cosmian,
-    policy::{AccessLevel, EnvironmentSet, PolicyDefinition, Project, Variable},
+    cosmian::{Cosmian, Endpoint},
+    local_environment::{LocalEnvironment, LocalTarget},
+    policy::{AccessLevel, EnvironmentSet, Policy, PolicyDefinition, Project, Variable},
     policy_store::{PolicyError, PolicyStore},
-    provision::provision,
+    provision::{self, Scope},
 };
-use keyhoster_sdk::config::ProviderKind;
-use std::{io::Write, path::PathBuf};
+use keyhoster_sdk::{config::ProviderKind, types::Environment};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 use url::Url;
 use uuid::Uuid;
+
+/// Import a `.env` file's values for the set's listed variables, as `provision` does.
+async fn provision(
+    store: &PolicyStore,
+    policy: &Policy,
+    source: &Path,
+    mut on_imported: impl FnMut(&str),
+) -> Result<Policy> {
+    let values = LocalEnvironment::File(source.to_owned()).read().await?;
+    let plan = provision::plan(
+        policy,
+        store.cosmian(),
+        1,
+        "development",
+        source.display().to_string(),
+        values,
+        Scope::Listed,
+    )
+    .await?;
+    provision::apply(store, "keyhoster", plan, |name| on_imported(name)).await
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -94,15 +119,9 @@ async fn main() -> Result<()> {
         writeln!(source, "{}=probe-secret", variable.name).context("write probe value")?;
     }
     let mut imported = Vec::new();
-    provision(
-        &loaded,
-        &operator,
-        1,
-        "development",
-        source.path(),
-        "keyhoster",
-        |name| imported.push(name.to_owned()),
-    )
+    provision(&store, &loaded, source.path(), |name| {
+        imported.push(name.to_owned());
+    })
     .await
     .context("provision through operator pipeline")?;
     ensure!(
@@ -148,34 +167,22 @@ async fn main() -> Result<()> {
         writeln!(source, "{}=duplicate", variable.name).context("add duplicate probe variable")?;
     }
     ensure!(
-        provision(
-            &loaded,
-            &operator,
-            1,
-            "development",
-            source.path(),
-            "keyhoster",
-            |_| {}
-        )
-        .await
-        .is_err(),
+        provision(&store, &loaded, source.path(), |_| {})
+            .await
+            .is_err(),
         "duplicate variables were accepted"
     );
     let mut rotated = tempfile::NamedTempFile::new().context("rotation source")?;
     for variable in &set.variables {
         writeln!(rotated, "{}=rotated-secret", variable.name).context("write rotation value")?;
     }
-    provision(
-        &loaded,
-        &operator,
-        1,
-        "development",
-        rotated.path(),
-        "keyhoster",
-        |_| {},
-    )
-    .await
-    .context("replace and regrant objects")?;
+    let rotation = provision(&store, &loaded, rotated.path(), |_| {})
+        .await
+        .context("replace and regrant objects")?;
+    ensure!(
+        rotation.revision() == 1,
+        "replacing listed values left the policy alone"
+    );
     for variable in &set.variables {
         ensure!(
             reader
@@ -188,9 +195,95 @@ async fn main() -> Result<()> {
         );
     }
 
+    // The operator's own objects stand in for a developer's Cosmian: one
+    // SecretData object per variable, its ID the variable's name.
+    let local = Endpoint {
+        url: url.clone(),
+        client_cert: certs.join("operator.crt"),
+        client_key: certs.join("operator.key"),
+        ca: certs.join("ca.crt"),
+    };
+    let prefix = format!("PROBE_{}", run.simple());
+    let local_names = [format!("{prefix}_SHARED"), format!("{prefix}_ADDED")];
+    let local_environment = LocalTarget::Cosmian(Box::new(local))
+        .open()
+        .context("open the local Cosmian")?;
+    local_environment
+        .write(
+            None,
+            Environment {
+                project_id: 1,
+                set: "development".to_owned(),
+                variables: local_names
+                    .iter()
+                    .map(|name| {
+                        (
+                            name.clone(),
+                            zeroize::Zeroizing::new(format!("local {name}")),
+                        )
+                    })
+                    .collect(),
+            },
+        )
+        .await
+        .context("write a local Cosmian environment")?;
+    let held = local_environment
+        .read()
+        .await
+        .context("read the local Cosmian back through Locate")?;
+    for name in &local_names {
+        ensure!(
+            held.get(name).map(|value| value.as_str()) == Some(format!("local {name}").as_str()),
+            "the local Cosmian did not return {name}"
+        );
+    }
+    ensure!(
+        held.keys()
+            .all(|name| !name.starts_with("probe/") && !name.starts_with("keyhoster/")),
+        "objects not named like variables were read as variables"
+    );
+    let adopted_values = held
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(&prefix))
+        .collect();
+    let plan = provision::plan(
+        &rotation,
+        &operator,
+        1,
+        "development",
+        "the local Cosmian".to_owned(),
+        adopted_values,
+        Scope::Adopt,
+    )
+    .await
+    .context("plan adopting the local Cosmian")?;
+    let adopted = provision::apply(&store, "keyhoster", plan, |_| {})
+        .await
+        .context("adopt the local Cosmian's variables")?;
+    ensure!(adopted.revision() == 3, "adopting reserves, then lists");
+    let (_, adopted_set) = adopted.set(1, "development").context("adopted set")?;
+    let mut added_objects = Vec::new();
+    for name in &local_names {
+        let entry = adopted_set
+            .variables
+            .iter()
+            .find(|variable| variable.name == *name)
+            .with_context(|| format!("{name} was not added to the set"))?;
+        ensure!(
+            reader
+                .get(&entry.object_id)
+                .await
+                .context("reader reads an adopted value")?
+                .as_str()
+                == format!("local {name}"),
+            "reader received the wrong adopted value"
+        );
+        added_objects.push(entry.object_id.clone());
+    }
+
     let removed = variable("API_TOKEN");
     let never_created = format!("probe/{run}/never-created");
-    let mut retiring = loaded.definition().clone();
+    let mut retiring = adopted.definition().clone();
     retiring
         .projects
         .first_mut()
@@ -200,7 +293,7 @@ async fn main() -> Result<()> {
         .retain(|entry| entry.name != removed.name);
     retiring.retired_objects = vec![removed.object_id.clone(), never_created.clone()];
     let retired = store
-        .save(retiring, Some(1), "keyhoster")
+        .save(retiring, Some(adopted.revision()), "keyhoster")
         .await
         .context("retire objects")?;
     for object_id in retired.retired_objects() {
@@ -234,20 +327,27 @@ async fn main() -> Result<()> {
         .save(cleaned, Some(retired.revision()), "keyhoster")
         .await
         .context("clear retired objects")?;
-    ensure!(cleaned.revision() == 3, "cleanup save is revision 3");
+    ensure!(cleaned.revision() == 5, "cleanup save is revision 5");
     operator
         .destroy(&policy_object)
         .await
         .context("remove probe policy")?;
-    for variable in &set.variables {
+    for object_id in set
+        .variables
+        .iter()
+        .map(|variable| &variable.object_id)
+        .chain(&added_objects)
+        .chain(&local_names)
+    {
         operator
-            .destroy(&variable.object_id)
+            .destroy(object_id)
             .await
             .context("remove probe value")?;
     }
     println!(
         "Live Cosmian probe passed: policy create, conflict, reader load and outsider denial; provisioning, \
-         mTLS reader grant, duplicate rejection, rotation; exists, destroy, idempotent destroy and retired cleanup."
+         mTLS reader grant, duplicate rejection, rotation; local Cosmian write, Locate read-back and adoption; \
+         exists, destroy, idempotent destroy and retired cleanup."
     );
     Ok(())
 }

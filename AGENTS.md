@@ -84,12 +84,24 @@ GitHub authorization also checks that the repository's numeric ID still matches 
 policy's `owner/repository` path.
 
 `src/cosmian.rs` speaks KMIP 2.1 JSON-TTLV over mTLS using `cosmian_kmip` types: Get,
-GetAttributes (existence without the value), Import plus an access grant, and Revoke
-then Destroy with `remove`. Cosmian answers a missing object with HTTP 422 and an
+GetAttributes (existence without the value), Import (`store`) and an access grant,
+Locate paged by `offset_items`, and Revoke then Destroy with `remove`. Cosmian answers a missing object with HTTP 422 and an
 `Object_Not_Found` or `Item_Not_Found` body; `find`/`exists` turn that into absence and
 destroying a missing object succeeds. KMIP errors can carry key material, so only that
 reason prefix is inspected, failures are logged with operation context only, and
 `main.rs` caps tracing at `info` for the same reason.
+
+### Local environments and import
+
+`src/local_environment.rs` is the developer's side: a `.env` file or a Cosmian instance
+holding one SecretData object per variable, its identifier the variable's name.
+`LocalTarget` names one; `open()` loads the identity, and the opened
+`LocalEnvironment` reads it as a source, reads it as a pull destination (a missing file
+holds nothing) and writes a pulled set. `src/provision.rs` splits an import in two:
+`plan` compares the source with what is stored and returns an `ImportPlan` the TUI
+lets the operator review, `apply` refuses a plan made against an older policy
+revision, reserves new object IDs in `retired_objects`, stores and grants each value,
+then lists the new variables.
 
 ### Terminal UI
 
@@ -109,6 +121,8 @@ held in `Zeroizing` and must never be logged or given a `Debug` impl.
 and Cosmian KMIP endpoints (using Cosmian's own TTLV codec). The KMS fixture serves the
 policy object from `FixtureState::policy` and counts policy and value reads separately,
 so tests can assert that a denied request never read a value. Fixture behavior is
-keyed by the bearer token value. `tests/tui.rs` drives `App` with keys and renders to
+keyed by the bearer token value. `tests/local_environment.rs` runs an in-memory KMS
+answering Get, Import, Locate and grants, for Cosmian local environments and for
+`plan`/`apply`. `tests/tui.rs` drives `App` with keys and renders to
 ratatui's `TestBackend`. `keyhoster_sdk/tests/environment.rs` covers the
 `.env` merge and write rules.
