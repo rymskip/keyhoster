@@ -3,7 +3,8 @@ services:
     image: ${KEYHOSTER_IMAGE:-ghcr.io/rymskip/keyhoster:latest}
     environment:
       KEYHOSTER_LISTEN: 0.0.0.0:8080
-      KEYHOSTER_PROVIDER: ${KEYHOSTER_PROVIDER:?Set gitlab or github}
+      # `gitlab` or `github`. No message after `:?`: Coolify takes one as the value.
+      KEYHOSTER_PROVIDER: ${KEYHOSTER_PROVIDER:?}
       # Passed through only when set; an empty value would count as configured.
       KEYHOSTER_POLICY_OBJECT:
       GITLAB_URL:
@@ -46,6 +47,9 @@ services:
       - --audit-enable
     environment:
       RUST_LOG: info
+    ports:
+      # Loopback only: the operator reaches it through an SSH tunnel.
+      - 127.0.0.1:${KEYHOSTER_KMS_PORT:-9798}:9998
     volumes:
       - kms-data:/data
       - ${KEYHOSTER_CERT_DIR:-./certs}/server.crt:/run/kms/server.crt:ro

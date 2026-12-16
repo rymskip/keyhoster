@@ -206,15 +206,26 @@ The image's health check runs `keyhoster health`, which requests `/healthz` from
 server on `KEYHOSTER_LISTEN`. It reports whether Keyhoster is serving, not whether Cosmian
 or the provider answers.
 
-Assign an HTTPS domain to Keyhoster's port `8080`. Cosmian has no published port
-or public domain. Its `/data` volume persists the KMS database and audit log.
-Keyhoster authenticates to it with mTLS; provider authentication happens at Keyhoster.
+Assign an HTTPS domain to Keyhoster's port `8080`. Cosmian has no public domain; it
+publishes port `9998` on the host's loopback only, as `KEYHOSTER_KMS_PORT` (default
+`9798`), for the operator to reach through an SSH tunnel. Its `/data` volume persists the
+KMS database and audit log. Keyhoster authenticates to it with mTLS; provider
+authentication happens at Keyhoster.
 
 For GitHub, additionally apply `compose.github.yml`, set `GITHUB_CLIENT_ID` and
 `GITHUB_CLIENT_SECRET_FILE` to a privately stored app-secret file readable by UID
 `65532`. The secret is mounted read-only and is never passed as a build argument.
 
-Mount certificates from `KEYHOSTER_CERT_DIR`:
+Generate the identities on a workstation, into a directory that does not exist yet:
+
+```sh
+pixi run certificates /path/to/keyhoster-certs
+```
+
+They are valid for 825 days (`--days`). Mount certificates from `KEYHOSTER_CERT_DIR`.
+Coolify resolves a volume path's variable to its default when the compose is saved, so
+there the files go in the service's own `certs/` directory
+(`/data/coolify/services/<uuid>/certs`); a missing file is mounted as an empty directory:
 
 - `server.crt` and `server.key`: Cosmian server identity, valid for DNS name `kms`.
 - `ca.crt`: trusted CA for the server and both clients.
