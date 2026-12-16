@@ -15,7 +15,6 @@ scripts = ["scripts/activate-rust.sh"]
 CARGO_HOME = "$HOME/.cargo"
 OPENSSL_CONF = "$CONDA_PREFIX/ssl/openssl.cnf"
 OPENSSL_MODULES = "$CONDA_PREFIX/lib/ossl-modules"
-RUSTUP_HOME = "$HOME/.pixi/envs/rustup/.rustup"
 
 [tasks]
 build = "cargo build --release"
