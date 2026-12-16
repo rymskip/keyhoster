@@ -8,7 +8,7 @@ use keyhoster::{
     local_environment::LocalTarget,
     policy_store::{DEFAULT_POLICY_OBJECT, PolicyStore},
     provision::{self, Scope},
-    server::{AppState, router},
+    server::{AppState, probe, router},
     tui::{
         self,
         config::{OperatorConfig, TuiConfig},
@@ -48,6 +48,11 @@ enum Command {
     },
     /// Serve environment retrieval to authenticated developers.
     Serve(Box<ServeArgs>),
+    /// Exit successfully when the server listening here answers its health check.
+    Health {
+        #[arg(long, env = "KEYHOSTER_LISTEN", default_value = DEFAULT_LISTEN)]
+        listen: SocketAddr,
+    },
     /// Pull one environment set into a .env file or your own Cosmian.
     Pull {
         #[arg(long, env = "KEYHOSTER_URL")]
@@ -135,9 +140,11 @@ impl LocalCosmianArgs {
     }
 }
 
+const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+
 #[derive(ClapArgs)]
 struct ServeArgs {
-    #[arg(long, env = "KEYHOSTER_LISTEN", default_value = "127.0.0.1:8080")]
+    #[arg(long, env = "KEYHOSTER_LISTEN", default_value = DEFAULT_LISTEN)]
     listen: SocketAddr,
     #[command(flatten)]
     cosmian: CosmianArgs,
@@ -341,6 +348,13 @@ async fn main() -> Result<()> {
                 .with_writer(LogSink::new(sender))
                 .init();
             tui::run(operator.into_config(), receiver).await?;
+        }
+        Command::Health { listen } => {
+            probe(
+                &http::client().context("initialize HTTP transport")?,
+                listen,
+            )
+            .await?;
         }
         Command::Serve(arguments) => {
             let ServeArgs {

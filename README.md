@@ -202,6 +202,10 @@ Set `KEYHOSTER_PROVIDER` and, for
 GitLab, `GITLAB_CLIENT_ID` and `GITLAB_REDIRECT_URI` (plus `GITLAB_URL` for a
 self-managed instance). The image contains no policy; edit it from the terminal UI.
 
+The image's health check runs `keyhoster health`, which requests `/healthz` from the
+server on `KEYHOSTER_LISTEN`. It reports whether Keyhoster is serving, not whether Cosmian
+or the provider answers.
+
 Assign an HTTPS domain to Keyhoster's port `8080`. Cosmian has no published port
 or public domain. Its `/data` volume persists the KMS database and audit log.
 Keyhoster authenticates to it with mTLS; provider authentication happens at Keyhoster.

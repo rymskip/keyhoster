@@ -17,5 +17,6 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 LABEL org.opencontainers.image.source=https://github.com/rymskip/keyhoster
 COPY --from=builder /build/target/release/keyhoster /usr/local/bin/keyhoster
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["keyhoster", "health"]
 ENTRYPOINT ["keyhoster"]
 CMD ["serve"]

@@ -6,13 +6,20 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use keyhoster::policy::{AccessLevel, EnvironmentSet, PolicyDefinition, Variable};
+use keyhoster::{
+    policy::{AccessLevel, EnvironmentSet, PolicyDefinition, Variable},
+    server::probe,
+};
 use keyhoster_sdk::{
     config::{LoginConfig, Provider, ProviderKind},
     types::Environment,
 };
-use std::sync::atomic::Ordering;
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::atomic::Ordering,
+};
 use support::{definition, fixture};
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 async fn request(
@@ -411,4 +418,58 @@ async fn policy_edits_apply_to_the_next_request_and_empty_sets_are_not_hosted() 
         .await
         .expect("response");
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn serve(
+    router: axum::Router,
+    bind: SocketAddr,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind(bind).await.expect("bind health listener");
+    let address = listener.local_addr().expect("health listener address");
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("serve");
+    });
+    (address, task)
+}
+
+#[tokio::test]
+async fn health_probe_reaches_a_server_listening_on_every_address() {
+    let fixture = fixture(None, ProviderKind::Gitlab).await;
+    let (address, task) = serve(
+        fixture.router.clone(),
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+    )
+    .await;
+    let client = keyhoster_sdk::http::client().expect("client");
+    probe(&client, address)
+        .await
+        .expect("healthy without a stored policy");
+    assert_eq!(
+        fixture.state.policy_gets.load(Ordering::SeqCst),
+        0,
+        "the health check never reaches Cosmian"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn health_probe_fails_without_a_server_or_on_an_error_status() {
+    let client = keyhoster_sdk::http::client().expect("client");
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind")
+        .local_addr()
+        .expect("address");
+    assert!(
+        probe(&client, closed).await.is_err(),
+        "nothing listens there"
+    );
+    let failing = axum::Router::new().route(
+        keyhoster::server::HEALTH_PATH,
+        axum::routing::get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+    );
+    let (address, task) = serve(failing, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await;
+    let failure = probe(&client, address).await.expect_err("503 is unhealthy");
+    assert!(format!("{failure:#}").contains("503"));
+    task.abort();
 }
