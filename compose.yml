@@ -1,7 +1,6 @@
 services:
   keyhoster:
-    build:
-      context: .
+    image: ${KEYHOSTER_IMAGE:-ghcr.io/rymskip/keyhoster:latest}
     environment:
       KEYHOSTER_LISTEN: 0.0.0.0:8080
       KEYHOSTER_PROVIDER: ${KEYHOSTER_PROVIDER:?Set gitlab or github}

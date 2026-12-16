@@ -3,7 +3,7 @@ name = "keyhoster_sdk"
 version = "0.1.0"
 edition = "2024"
 description = "Rust client for repository-authorized environment sharing"
-repository = "https://gitlab.com/rymskip/keyhoster"
+repository = "https://github.com/rymskip/keyhoster"
 readme = "README.md"
 publish = false
 
