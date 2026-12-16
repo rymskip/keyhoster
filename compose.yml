@@ -26,7 +26,9 @@ services:
       start_period: 10s
       retries: 3
     depends_on:
-      - kms
+      kms:
+        # Every request reads the policy from Cosmian.
+        condition: service_healthy
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -49,6 +51,21 @@ services:
       - ${KEYHOSTER_CERT_DIR:-./certs}/server.crt:/run/kms/server.crt:ro
       - ${KEYHOSTER_CERT_DIR:-./certs}/server.key:/run/kms/server.key:ro
       - ${KEYHOSTER_CERT_DIR:-./certs}/ca.crt:/run/kms/ca.crt:ro
+    healthcheck:
+      # /version answers without a client certificate; the server certificate is
+      # signed by this deployment's own CA, so it is not checked here.
+      test:
+        - CMD
+        - wget
+        - -q
+        - --no-check-certificate
+        - -O
+        - /dev/null
+        - https://localhost:9998/version
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     restart: unless-stopped
 
 volumes:

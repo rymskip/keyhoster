@@ -193,7 +193,7 @@ Until a policy is saved, retrievals answer `503`. There is no public KMIP proxy 
 provisioning endpoint. Audit logs record user ID, username, project, and set without
 values or tokens.
 
-## Coolify deployment
+## Compose deployment
 
 Use `compose.yml` as a Docker Compose resource. It runs the published image
 `ghcr.io/rymskip/keyhoster:latest`, built from `main` by `.github/workflows/image.yml`;
