@@ -15,7 +15,8 @@ use cosmian_kmip::{
     ttlv::{TTLV, from_ttlv, to_ttlv},
 };
 use cosmian_kms_access::access::{Access, SuccessResponse};
-use reqwest::{Certificate, Client, Identity, StatusCode};
+use reqwest::{Client, StatusCode};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeSet,
@@ -43,6 +44,32 @@ impl Endpoint {
     pub fn connect(&self) -> Result<Cosmian> {
         Cosmian::mtls(&self.url, &self.client_cert, &self.client_key, &self.ca)
     }
+}
+
+/// mTLS to Cosmian, trusting only its CA. Resumption is off: Cosmian issues session
+/// tickets but answers every resumed handshake with an `internal_error` alert, so a
+/// client that resumes fails on each new connection after its first.
+fn tls_config(cert: &Path, key: &Path, ca: &Path) -> Result<rustls::ClientConfig> {
+    let certificates = CertificateDer::pem_file_iter(cert)
+        .context("read Cosmian client certificate")?
+        .collect::<Result<Vec<_>, _>>()
+        .context("parse Cosmian client certificate")?;
+    let key = PrivateKeyDer::from_pem_file(key).context("read Cosmian client private key")?;
+    let mut roots = rustls::RootCertStore::empty();
+    for authority in CertificateDer::pem_file_iter(ca).context("read Cosmian CA certificate")? {
+        roots
+            .add(authority.context("parse Cosmian CA certificate")?)
+            .context("trust Cosmian CA certificate")?;
+    }
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("choose TLS protocol versions")?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certificates, key)
+        .context("pair Cosmian client certificate and key")?;
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(config)
 }
 
 enum Reply<Response> {
@@ -76,14 +103,9 @@ impl Cosmian {
                 && base.fragment().is_none(),
             "Cosmian URL must use HTTPS without credentials, query, or fragment"
         );
-        let mut identity =
-            Zeroizing::new(std::fs::read(cert).context("read Cosmian client certificate")?);
-        identity.extend_from_slice(&std::fs::read(key).context("read Cosmian client private key")?);
-        let ca = std::fs::read(ca).context("read Cosmian CA certificate")?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .identity(Identity::from_pem(&identity).context("parse Cosmian mTLS identity")?)
-            .add_root_certificate(Certificate::from_pem(&ca).context("parse Cosmian CA")?)
+            .tls_backend_preconfigured(tls_config(cert, key, ca)?)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()

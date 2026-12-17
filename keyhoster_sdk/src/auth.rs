@@ -198,7 +198,7 @@ async fn gitlab_login(
             result.context("complete GitLab login")?,
         ))
         .set_pkce_verifier(verifier)
-        .request_async(http_client)
+        .request_async(&http::OAuthTransport::new(http_client))
         .await
         .context("exchange GitLab authorization code")?;
     Ok(Zeroizing::new(token.access_token().secret().clone()))
@@ -225,7 +225,7 @@ async fn github_login(
         .exchange_device_code()
         .add_scope(Scope::new("repo".to_owned()))
         .add_scope(Scope::new("offline_access".to_owned()))
-        .request_async(http_client)
+        .request_async(&http::OAuthTransport::new(http_client))
         .await
         .context("request GitHub device authorization")?;
     ensure!(
@@ -236,8 +236,9 @@ async fn github_login(
         verification_uri: details.verification_uri().url().clone(),
         user_code: Zeroizing::new(details.user_code().secret().clone()),
     });
+    let transport = http::OAuthTransport::new(http_client);
     let token = tokio::select! {
-        token = client.exchange_device_access_token(&details).request_async(http_client, tokio::time::sleep, None) => token.context("complete GitHub device authorization")?,
+        token = client.exchange_device_access_token(&details).request_async(&transport, tokio::time::sleep, None) => token.context("complete GitHub device authorization")?,
         cause = cancellation(cancelled) => return Err(cause),
     };
     Ok(Zeroizing::new(token.access_token().secret().clone()))
