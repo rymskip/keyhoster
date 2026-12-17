@@ -35,7 +35,7 @@ impl IntoResponse for ApiError {
             ),
             Self::Changed => (
                 StatusCode::CONFLICT,
-                "environment set changed while storing; values it no longer lists were not kept",
+                "environment set changed while storing; check its variables and store again",
             ),
             Self::Unprocessable(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
             Self::Unavailable(operation) => {

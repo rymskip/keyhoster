@@ -103,7 +103,11 @@ async fn authenticated(
     headers: &HeaderMap,
 ) -> Result<(Principal, Policy), ApiError> {
     let user = state.authorization.authenticate(bearer(headers)?).await?;
-    let policy = state.policy.load().await.map_err(|cause| {
+    Ok((user, current_policy(state).await?))
+}
+
+async fn current_policy(state: &AppState) -> Result<Policy, ApiError> {
+    state.policy.load().await.map_err(|cause| {
         match &cause {
             PolicyError::NotProvisioned | PolicyError::Invalid(_) => {
                 tracing::error!(%cause, "policy unusable");
@@ -114,8 +118,7 @@ async fn authenticated(
             }
         }
         ApiError::Unavailable("policy")
-    })?;
-    Ok((user, policy))
+    })
 }
 
 /// The first line of a Cosmian error: KMIP errors can carry key material further down.
@@ -172,10 +175,11 @@ async fn environment(
 
 /// Replace the values of variables the set lists. Each is stored as the
 /// server's own object, since Cosmian lets only an object's owner replace it.
-/// Destroys each value just stored whose variable the set no longer lists
-/// under the same object ID, and names them. An operator's delete saves the
-/// policy before it destroys, so a write racing it is caught here rather than
-/// left as an object nothing lists.
+/// Names each variable just stored that the set no longer lists as it was,
+/// and destroys its value when no set references the object at all. An
+/// operator's delete saves the policy before it destroys, so a write racing it
+/// is caught here rather than left as an object nothing lists; a renamed or
+/// moved variable keeps its object.
 async fn withdraw_unlisted(
     state: &AppState,
     project_id: u64,
@@ -185,24 +189,33 @@ async fn withdraw_unlisted(
     if stored.is_empty() {
         return Ok(Vec::new());
     }
-    let current = state.policy.load().await.map_err(|cause| {
-        tracing::error!(project_id, set = %set_name, cause = %cause, "rereading the policy after a store failed");
-        ApiError::Unavailable("Cosmian policy load")
-    })?;
+    let current = current_policy(state).await?;
     let listed = current
         .set(project_id, set_name)
         .map(|(_, set)| set.variables.as_slice())
         .unwrap_or_default();
+    let referenced = |object_id: &str| {
+        current
+            .projects()
+            .iter()
+            .flat_map(|project| &project.sets)
+            .flat_map(|set| &set.variables)
+            .any(|other| other.object_id == object_id)
+    };
     let mut withdrawn = Vec::new();
     for variable in stored {
         if listed.contains(variable) {
+            continue;
+        }
+        withdrawn.push(variable.name.clone());
+        if referenced(&variable.object_id) {
             continue;
         }
         if let Err(cause) = state.policy.cosmian().destroy(&variable.object_id).await {
             tracing::error!(project_id, set = %set_name, variable = %variable.name, cause = %operation_context(&cause), "destroying a value the set stopped listing failed");
             return Err(ApiError::Unavailable("Cosmian Destroy"));
         }
-        withdrawn.push(variable.name.clone());
+        tracing::warn!(project_id, set = %set_name, variable = %variable.name, "destroyed a value no set lists any longer");
     }
     Ok(withdrawn)
 }
@@ -259,7 +272,7 @@ async fn store(
         return Err(ApiError::Unavailable("Cosmian Import"));
     }
     if !withdrawn.is_empty() {
-        tracing::warn!(user_id = user.id, username = %user.username, project_id, set = %set_name, withdrawn = ?withdrawn, "the set stopped listing variables while they were stored; their values were destroyed");
+        tracing::warn!(user_id = user.id, username = %user.username, project_id, set = %set_name, withdrawn = ?withdrawn, "the set changed while these variables were stored");
         return Err(ApiError::Changed);
     }
     let stored: Vec<String> = stored

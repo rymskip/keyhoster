@@ -90,9 +90,10 @@ construction and is built from env at `serve` startup.
 `GET /v1/projects/{id}/sets/{name}` and `PUT` on the same path, which stores new
 values for variables the set lists after authorizing the set's write role. A store is
 validated whole before its first write; a failure part way logs which values landed.
-After writing it rereads the policy and destroys any value it wrote whose variable the
-set stopped listing meanwhile (`409`), since a delete racing it would otherwise leave an
-object nothing lists. A failed grant after a successful import is left for a retry: the
+After writing it rereads the policy and answers `409` when the set no longer lists a
+variable it wrote as it was. Of those, it destroys each value no set references any
+longer, since a delete racing it would otherwise leave an object nothing lists; a
+renamed or moved variable keeps its object. A failed grant after a successful import is left for a retry: the
 value is listed and readable, and destroying it would lose it. Order matters and is security relevant: parse the
 bearer token, authenticate it with the provider, load the policy from Cosmian, look up
 the project and set, authorize current membership or permission, and only then fetch

@@ -660,3 +660,44 @@ async fn a_value_the_set_stops_listing_during_a_store_is_destroyed() {
     );
     assert!(fixture.state.stored.lock().expect("stored lock").is_empty());
 }
+
+#[tokio::test]
+async fn a_variable_renamed_during_a_store_keeps_its_value() {
+    let fixture = fixture(Some(definition()), ProviderKind::Gitlab).await;
+    fixture.state.roles.lock().expect("role lock").insert(1, 50);
+    let mut edited = definition();
+    for variable in &mut edited.projects[0].sets[0].variables {
+        if variable.name == "DATABASE_PASSWORD" {
+            variable.name = "DB_PASSWORD".to_owned();
+        }
+    }
+    *fixture.state.policy_after_import.lock().expect("edit lock") =
+        Some(serde_json::to_string(&edited).expect("encode edited policy"));
+    let response = store_request(
+        &fixture,
+        Some("allowed"),
+        1,
+        r#"{"variables":{"DATABASE_PASSWORD":"renamed-secret"}}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        fixture
+            .state
+            .destroyed
+            .lock()
+            .expect("destroyed lock")
+            .is_empty(),
+        "a value the policy still references is never destroyed"
+    );
+    assert_eq!(
+        fixture
+            .state
+            .stored
+            .lock()
+            .expect("stored lock")
+            .get("project-1/DATABASE_PASSWORD")
+            .map(String::as_str),
+        Some("renamed-secret")
+    );
+}
