@@ -17,7 +17,8 @@ Each environment set belongs to one numeric GitLab project ID. Every retrieval:
 2. Confirms the account is active through `/api/v4/user`.
 3. Reads `/api/v4/projects/:id/members/all/:user_id` with that same token.
 4. Requires active, unexpired membership at the configured minimum role.
-5. Reads the current policy from Cosmian and retrieves only that set's object IDs.
+5. Reads the current policy from Cosmian and retrieves only the object IDs of the
+   variables the request names that the set lists; the set's others never leave the server.
 
 Effective membership includes direct, inherited, and invited-group access.
 Developer (`30`) is the minimum supported role; a set can require Maintainer
@@ -112,11 +113,13 @@ Any build works; the client fetches the server's public login settings from
 
 ```sh
 KEYHOSTER_URL=https://keys.example.com pixi run pull -- \
-  --project 123456 --template /path/to/repository/.env.example \
-  --output /path/to/repository/.env
+  --project 123456 --variables DATABASE_URL,API_KEY \
+  --template /path/to/repository/.env.example --output /path/to/repository/.env
 ```
 
-The default set is `development`. For GitLab, the client opens the browser, verifies
+`--variables` names what the pull asks for, as a comma-separated list or the path of
+a `.csv` file of names; the set's other variables are never sent. The default set is
+`development`. For GitLab, the client opens the browser, verifies
 the loopback callback's CSRF state, exchanges the code using PKCE, and sends the
 access token to Keyhoster over HTTPS. Tokens are not persisted.
 
@@ -198,8 +201,10 @@ COSMIAN_CA_PATH=/path/to/ca.crt \
 
 Keyhoster listens on `127.0.0.1:8080`; set `KEYHOSTER_LISTEN` for a container.
 `GET /healthz` checks the process. `GET /v1/login` returns the provider settings
-clients sign in with (public data only). `GET /v1/projects/{id}/sets/{name}` requires
-`Authorization: Bearer <provider OAuth access token>`. `PUT` on the same path, with
+clients sign in with (public data only). `POST /v1/projects/{id}/sets/{name}/read`, with
+`{"variables": ["NAME"]}`, returns the values of the named variables the set lists and
+requires `Authorization: Bearer <provider OAuth access token>`.
+`PUT /v1/projects/{id}/sets/{name}`, with
 `{"variables": {"NAME": "value"}}`, replaces the values of variables the set lists and
 needs the set's write role; a variable the set does not list is refused, and nothing
 is written unless the whole request is valid. Responses use `no-store`. Until a

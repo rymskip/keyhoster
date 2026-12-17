@@ -22,19 +22,40 @@ use support::{definition, fixture};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
+/// Every variable the fixtures' sets list, so a read asks for all of them.
+const EVERY_VARIABLE: &str =
+    r#"{"variables":["API_TOKEN","DATABASE_PASSWORD","MISSING","PRODUCTION_TOKEN"]}"#;
+
 async fn request(
     fixture: &support::Fixture,
     token: Option<&str>,
     project_id: u64,
 ) -> axum::response::Response {
-    let mut request = Request::builder().uri(format!("/v1/projects/{project_id}/sets/development"));
+    read_request(fixture, token, project_id, "development", EVERY_VARIABLE).await
+}
+
+async fn read_request(
+    fixture: &support::Fixture,
+    token: Option<&str>,
+    project_id: u64,
+    set: &str,
+    body: &str,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/projects/{project_id}/sets/{set}/read"))
+        .header("content-type", "application/json");
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
     fixture
         .router
         .clone()
-        .oneshot(request.body(Body::empty()).expect("request body"))
+        .oneshot(
+            request
+                .body(Body::from(body.to_owned()))
+                .expect("request body"),
+        )
         .await
         .expect("route response")
 }
@@ -181,18 +202,7 @@ async fn roles_and_environment_sets_are_checked_independently() {
             expected
         );
     }
-    let response = fixture
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/projects/1/sets/production")
-                .header("authorization", "Bearer allowed")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
+    let response = read_request(&fixture, Some("allowed"), 1, "production", EVERY_VARIABLE).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
@@ -441,18 +451,7 @@ async fn policy_edits_apply_to_the_next_request_and_empty_sets_are_not_hosted() 
         }],
     });
     fixture.state.store_policy(&added_set);
-    let response = fixture
-        .router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/projects/1/sets/production")
-                .header("authorization", "Bearer allowed")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
+    let response = read_request(&fixture, Some("allowed"), 1, "production", EVERY_VARIABLE).await;
     assert_eq!(response.status(), StatusCode::OK);
 }
 
@@ -700,4 +699,54 @@ async fn a_variable_renamed_during_a_store_keeps_its_value() {
             .map(String::as_str),
         Some("renamed-secret")
     );
+}
+
+#[tokio::test]
+async fn a_read_returns_only_the_variables_it_names() {
+    let mut definition = definition();
+    definition.projects[0].sets[0].variables.push(Variable {
+        name: "UNREAD".to_owned(),
+        object_id: "project-1/UNREAD".to_owned(),
+    });
+    let fixture = fixture(Some(definition), ProviderKind::Gitlab).await;
+    let response = read_request(
+        &fixture,
+        Some("allowed"),
+        1,
+        "development",
+        r#"{"variables":["DATABASE_PASSWORD","NOT_LISTED"]}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let environment: Environment = serde_json::from_slice(
+        &to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("response bytes"),
+    )
+    .expect("environment response");
+    assert_eq!(
+        environment.variables.keys().collect::<Vec<_>>(),
+        ["DATABASE_PASSWORD"]
+    );
+    assert_eq!(
+        fixture.state.value_gets.load(Ordering::SeqCst),
+        1,
+        "the unread variable's value is never fetched"
+    );
+}
+
+#[tokio::test]
+async fn a_read_naming_no_valid_variables_is_refused_before_any_value_is_read() {
+    let fixture = fixture(Some(definition()), ProviderKind::Gitlab).await;
+    for body in [
+        r#"{"variables":[]}"#,
+        r#"{"variables":["NOT-A-NAME"]}"#,
+        r#"{"variables":["DATABASE_PASSWORD"],"extra":true}"#,
+    ] {
+        let status = read_request(&fixture, Some("allowed"), 1, "development", body)
+            .await
+            .status();
+        assert_eq!(status.as_u16() / 100, 4, "{body} answers {status}");
+    }
+    assert_eq!(fixture.state.value_gets.load(Ordering::SeqCst), 0);
 }

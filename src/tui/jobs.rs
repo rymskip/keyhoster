@@ -61,6 +61,8 @@ pub struct PullRequest {
     pub server: Url,
     pub project_id: u64,
     pub set: String,
+    /// The variables to pull; the set's others are never sent.
+    pub variables: BTreeSet<String>,
     pub destination: LocalTarget,
     pub template: Option<PathBuf>,
 }
@@ -506,7 +508,7 @@ async fn pull(
     let token = authenticate(&client, reporter, cancel).await?;
     reporter.progress("Retrieving environment");
     let environment = client
-        .retrieve(&token, request.project_id, &request.set)
+        .retrieve(&token, request.project_id, &request.set, request.variables)
         .await?;
     reporter.progress(format!("Comparing with {}", request.destination));
     let current = request

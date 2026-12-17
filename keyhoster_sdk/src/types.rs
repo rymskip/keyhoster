@@ -1,8 +1,29 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
-/// A complete environment set returned by Keyhoster.
+/// The most variables one read may ask for.
+pub const MAX_READ_VARIABLES: usize = 4096;
+
+/// The variables a read asks for. Only those of them the set lists come back,
+/// so a client receives nothing it does not read.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadRequest {
+    pub variables: BTreeSet<String>,
+}
+
+impl ReadRequest {
+    /// Whether the request names at least one variable, no more than
+    /// [`MAX_READ_VARIABLES`], each a valid name.
+    pub fn is_valid(&self) -> bool {
+        !self.variables.is_empty()
+            && self.variables.len() <= MAX_READ_VARIABLES
+            && self.variables.iter().all(|name| valid_variable_name(name))
+    }
+}
+
+/// The values of an environment set's variables a read asked for.
 #[derive(Deserialize, Serialize)]
 pub struct Environment {
     pub project_id: u64,

@@ -27,10 +27,12 @@ const ROLE_LABELS: &[&str] = &["Developer (30)", "Maintainer (40)", "Owner (50)"
 /// The import form's `.env` path field, then its Cosmian URL, certificate, key and CA.
 const IMPORT_FILE: usize = 2;
 const IMPORT_COSMIAN: [usize; 4] = [3, 4, 5, 6];
-/// The pull form's output, template, then its Cosmian URL, certificate, key and CA.
-const PULL_OUTPUT: usize = 3;
-const PULL_TEMPLATE: usize = 4;
-const PULL_COSMIAN: [usize; 4] = [5, 6, 7, 8];
+/// The pull form's variables, output, template, then its Cosmian URL,
+/// certificate, key and CA.
+const PULL_VARIABLES: usize = 3;
+const PULL_OUTPUT: usize = 4;
+const PULL_TEMPLATE: usize = 5;
+const PULL_COSMIAN: [usize; 4] = [6, 7, 8, 9];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -236,6 +238,7 @@ impl App {
                     ),
                     Field::text("Project ID", ""),
                     Field::text("Set", "development"),
+                    Field::text("Variables (NAME,NAME or names.csv)", ""),
                     Field::text("Output .env", ".env"),
                     Field::text("Template (optional)", ""),
                 ]
@@ -1288,6 +1291,8 @@ impl App {
         if set.is_empty() {
             return Err("Enter a set name".to_owned());
         }
+        let variables = crate::variable_list::parse(self.pull_form.trimmed(PULL_VARIABLES))
+            .map_err(|cause| format!("{cause:#}"))?;
         let destination = local_target(&self.pull_form, PULL_OUTPUT, PULL_COSMIAN)?;
         let template = optional(self.pull_form.trimmed(PULL_TEMPLATE)).map(PathBuf::from);
         if template.is_some() && matches!(destination, LocalTarget::Cosmian(_)) {
@@ -1299,6 +1304,7 @@ impl App {
             server,
             project_id,
             set: set.to_owned(),
+            variables,
             destination,
             template,
         })

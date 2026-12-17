@@ -18,7 +18,7 @@ keyhoster_sdk = { git = "https://github.com/rymskip/keyhoster.git" }
 ```rust,no_run
 use anyhow::{Context, Result};
 use keyhoster_sdk::{client::Client, environment_file};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 use url::Url;
 
 async fn initialize() -> Result<()> {
@@ -38,7 +38,8 @@ async fn initialize() -> Result<()> {
         )
         .await
         .context("sign in")?;
-    let environment = client.retrieve(&token, 123456, "development")
+    let variables = BTreeSet::from(["DATABASE_URL".to_owned(), "API_KEY".to_owned()]);
+    let environment = client.retrieve(&token, 123456, "development", variables)
         .await.context("retrieve repository environment")?;
     environment_file::write(Path::new(".env"), Some(Path::new(".env.example")), environment)
         .context("save environment")?;
@@ -58,6 +59,10 @@ Returned token and environment values are zeroized when dropped. They have no
 SDK. Authentication never writes to the terminal: the caller decides how to show the
 prompt, and login stops with an error once the cancellation future resolves.
 Existing tokens may be supplied directly to `Client::retrieve`.
+
+`Client::retrieve` names the variables it reads, and the server returns only those
+the set lists: a set's other values never reach the client. It refuses a response
+holding a variable it did not ask for.
 
 `Client::store(&token, project_id, set, variables)` replaces the values of variables
 the set already lists and needs the set's write role. It confirms the server stored

@@ -9,3 +9,4 @@ pub mod policy_store;
 pub mod provision;
 pub mod server;
 pub mod tui;
+pub mod variable_list;

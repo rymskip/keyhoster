@@ -87,7 +87,8 @@ construction and is built from env at `serve` startup.
 ### Retrieval path
 
 `src/server.rs` exposes `GET /v1/login` (public provider settings),
-`GET /v1/projects/{id}/sets/{name}` and `PUT` on the same path, which stores new
+`POST /v1/projects/{id}/sets/{name}/read`, which returns only the variables the request
+names that the set lists, and `PUT /v1/projects/{id}/sets/{name}`, which stores new
 values for variables the set lists after authorizing the set's write role. A store is
 validated whole before its first write; a failure part way logs which values landed.
 After writing it rereads the policy and answers `409` when the set no longer lists a

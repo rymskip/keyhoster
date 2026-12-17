@@ -61,6 +61,10 @@ enum Command {
         project: u64,
         #[arg(long, default_value = "development")]
         set: String,
+        /// The variables to pull, as NAME,NAME or the path of a .csv file of
+        /// names; the set's others are never sent.
+        #[arg(long)]
+        variables: String,
         /// The .env file to write; `.env` unless a local Cosmian is named.
         #[arg(long)]
         output: Option<PathBuf>,
@@ -471,11 +475,13 @@ async fn main() -> Result<()> {
             server,
             project,
             set,
+            variables,
             output,
             template,
             local,
         } => {
             init_terminal_logging();
+            let variables = keyhoster::variable_list::parse(&variables)?;
             let destination = match (local.endpoint()?, output) {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("name either --output or a local Cosmian, not both")
@@ -491,7 +497,7 @@ async fn main() -> Result<()> {
             let client = Client::new(server).context("configure Keyhoster SDK")?;
             let token = sign_in(&client).await?;
             let environment = client
-                .retrieve(&token, project, &set)
+                .retrieve(&token, project, &set, variables)
                 .await
                 .context("pull project environment")?;
             destination

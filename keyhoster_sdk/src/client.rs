@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -7,7 +7,7 @@ use crate::{
     auth::{self, LoginPrompt},
     config::{LoginConfig, validate_https},
     http,
-    types::{Environment, StoreRequest, Stored, valid_variable_name},
+    types::{Environment, ReadRequest, StoreRequest, Stored, valid_variable_name},
 };
 
 /// HTTPS client that needs only the Keyhoster URL, never Cosmian or the policy.
@@ -56,13 +56,31 @@ impl Client {
             .context("authenticate repository identity")
     }
 
-    /// Retrieve exactly the requested project and environment set.
-    pub async fn retrieve(&self, token: &str, project_id: u64, set: &str) -> Result<Environment> {
+    /// Retrieve the values of `variables` that the project's environment set
+    /// lists. The set's other variables never leave the server.
+    pub async fn retrieve(
+        &self,
+        token: &str,
+        project_id: u64,
+        set: &str,
+        variables: BTreeSet<String>,
+    ) -> Result<Environment> {
         ensure!(!token.is_empty(), "missing access token");
+        let request = ReadRequest { variables };
+        ensure!(
+            request.is_valid(),
+            "a read must name valid variables, at least one and not too many"
+        );
+        let mut endpoint = self.set_endpoint(project_id, set)?;
+        endpoint
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("Keyhoster URL cannot hold path segments"))?
+            .push("read");
         let response = self
             .transport
-            .get(self.set_endpoint(project_id, set)?)
+            .post(endpoint)
             .bearer_auth(token)
+            .json(&request)
             .send()
             .await
             .context("retrieve environment")?;
@@ -74,14 +92,10 @@ impl Client {
             environment.project_id == project_id && environment.set == set,
             "Keyhoster returned a different project or environment set"
         );
-        ensure!(
-            !environment.variables.is_empty(),
-            "Keyhoster returned an empty environment"
-        );
         for (name, value) in &environment.variables {
             ensure!(
-                valid_variable_name(name) && !value.contains('\0'),
-                "Keyhoster returned an invalid environment variable"
+                request.variables.contains(name) && !value.contains('\0'),
+                "Keyhoster returned a variable the read did not ask for, or an invalid value"
             );
         }
         Ok(environment)

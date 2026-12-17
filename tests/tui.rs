@@ -467,7 +467,9 @@ fn a_configured_local_cosmian_is_the_default_source_and_destination() {
     assert_eq!(app.screen, Screen::Pull);
     press(&mut app, &[Key::Down]);
     type_text(&mut app, "1");
-    press(&mut app, &[Key::Down, Key::Down, Key::Down]);
+    press(&mut app, &[Key::Down, Key::Down]);
+    type_text(&mut app, "DATABASE_PASSWORD");
+    press(&mut app, &[Key::Down, Key::Down]);
     type_text(&mut app, ".env.example");
     assert!(app.handle(Key::Enter).is_none());
     assert!(
@@ -497,11 +499,28 @@ fn pull_shows_the_login_prompt_cancels_on_escape_and_previews_names_only() {
     assert_eq!(app.screen, Screen::Pull);
     press(&mut app, &[Key::Down]);
     type_text(&mut app, "1");
+    assert!(app.handle(Key::Enter).is_none());
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|status| status.text.contains("name the variables to pull")),
+        "a pull names its variables"
+    );
+    press(&mut app, &[Key::Down, Key::Down]);
+    type_text(&mut app, "DATABASE_PASSWORD, API_KEY");
     let Some(Effect::Start(Job::Pull(request))) = app.handle(Key::Enter) else {
         panic!("submitting the pull form starts a pull");
     };
     assert_eq!(request.server.as_str(), "https://keys.example/");
     assert_eq!(request.project_id, 1);
+    assert_eq!(
+        request
+            .variables
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["API_KEY", "DATABASE_PASSWORD"]
+    );
     app.apply(JobEvent::LoginPrompt(LoginPrompt::DeviceCode {
         verification_uri: Url::parse("https://github.com/login/device").expect("URL"),
         user_code: Zeroizing::new("ABCD-1234".to_owned()),

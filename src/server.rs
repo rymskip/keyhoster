@@ -10,11 +10,11 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, header},
-    routing::get,
+    routing::{get, post, put},
 };
 use keyhoster_sdk::{
     config::{LoginConfig, Provider},
-    types::{Environment, StoreRequest, Stored, valid_variable_name},
+    types::{Environment, ReadRequest, StoreRequest, Stored, valid_variable_name},
 };
 use std::{
     collections::BTreeMap,
@@ -47,9 +47,10 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(|| async { "ok" }))
         .route("/v1/login", get(login))
+        .route("/v1/projects/{project_id}/sets/{set}", put(store))
         .route(
-            "/v1/projects/{project_id}/sets/{set}",
-            get(environment).put(store),
+            "/v1/projects/{project_id}/sets/{set}/read",
+            post(environment),
         )
         .layer(DefaultBodyLimit::max(MAX_STORE_BYTES))
         .layer(tower::limit::ConcurrencyLimitLayer::new(64))
@@ -130,10 +131,12 @@ fn operation_context(cause: &anyhow::Error) -> String {
         .unwrap_or_default()
 }
 
+/// The values of the variables the request names that the set lists.
 async fn environment(
     State(state): State<AppState>,
     Path((project_id, set_name)): Path<(u64, String)>,
     headers: HeaderMap,
+    Json(request): Json<ReadRequest>,
 ) -> Result<([(header::HeaderName, &'static str); 2], Json<Environment>), ApiError> {
     let (user, policy) = authenticated(&state, &headers).await?;
     let token = bearer(&headers)?;
@@ -145,8 +148,17 @@ async fn environment(
         .authorization
         .authorize(token, &user, project, set.minimum_access_level)
         .await?;
+    if !request.is_valid() {
+        return Err(ApiError::Unprocessable(
+            "a read must name valid variables, at least one and not too many",
+        ));
+    }
     let mut variables = BTreeMap::new();
-    for variable in &set.variables {
+    let asked = set
+        .variables
+        .iter()
+        .filter(|variable| request.variables.contains(&variable.name));
+    for variable in asked {
         let value = state
             .policy
             .cosmian()
