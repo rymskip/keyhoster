@@ -1,5 +1,5 @@
 use crate::{
-    cosmian::Cosmian,
+    cosmian::{Cosmian, Grant},
     policy::{Policy, PolicyDefinition},
 };
 use keyhoster_sdk::config::ProviderKind;
@@ -129,7 +129,7 @@ impl PolicyStore {
         let encoded = serde_json::to_string(policy.definition())
             .map_err(|cause| PolicyError::Invalid(anyhow::Error::new(cause)))?;
         self.cosmian
-            .import(&self.object_id, &encoded, reader)
+            .import(&self.object_id, &encoded, reader, Grant::Read)
             .await
             .map_err(PolicyError::Cosmian)?;
         Ok(policy)

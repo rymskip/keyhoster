@@ -157,9 +157,10 @@ fn render_sets(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|set| {
             ListItem::new(format!(
-                "{}  ({})",
+                "{}  (read {}, write {})",
                 set.name,
-                set.minimum_access_level.label()
+                set.minimum_access_level.label(),
+                set.minimum_write_access_level.label()
             ))
         })
         .collect();

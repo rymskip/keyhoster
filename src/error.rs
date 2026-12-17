@@ -9,6 +9,12 @@ pub enum ApiError {
     Unauthorized,
     Forbidden,
     NotFound,
+    /// A variable the set lists has no stored value yet.
+    Incomplete,
+    /// The set stopped listing a variable while its value was being stored.
+    Changed,
+    /// A store named a variable the set does not list, or an invalid value.
+    Unprocessable(&'static str),
     Unavailable(&'static str),
 }
 
@@ -23,6 +29,15 @@ impl IntoResponse for ApiError {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "invalid authentication"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "insufficient project access"),
             Self::NotFound => (StatusCode::NOT_FOUND, "environment set not found"),
+            Self::Incomplete => (
+                StatusCode::CONFLICT,
+                "environment set lists a variable with no stored value",
+            ),
+            Self::Changed => (
+                StatusCode::CONFLICT,
+                "environment set changed while storing; values it no longer lists were not kept",
+            ),
+            Self::Unprocessable(message) => (StatusCode::UNPROCESSABLE_ENTITY, message),
             Self::Unavailable(operation) => {
                 tracing::error!(operation, "upstream operation failed");
                 (

@@ -31,6 +31,31 @@ use keyhoster_sdk::http;
 /// How many object IDs one `Locate` asks for.
 const LOCATE_PAGE: i32 = 500;
 
+/// What an object's owner lets another identity do with it. Only the owner can
+/// replace an object, whatever it grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grant {
+    /// The server reads the operator's policy.
+    Read,
+    /// The operator reads the server's values, sees whether each exists, and
+    /// destroys the ones it retires.
+    Manage,
+}
+
+impl Grant {
+    fn operations(self) -> Vec<KmipOperation> {
+        match self {
+            Self::Read => Vec::from([KmipOperation::Get]),
+            Self::Manage => Vec::from([
+                KmipOperation::Get,
+                KmipOperation::GetAttributes,
+                KmipOperation::Revoke,
+                KmipOperation::Destroy,
+            ]),
+        }
+    }
+}
+
 /// A Cosmian instance and the mTLS identity that reaches it.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
@@ -229,10 +254,16 @@ impl Cosmian {
         }
     }
 
-    /// Store a value under `object_id` and let `reader` read it.
-    pub async fn import(&self, object_id: &str, value: &str, reader: &str) -> Result<()> {
+    /// Store a value under `object_id` and grant `grantee` `grant` on it.
+    pub async fn import(
+        &self,
+        object_id: &str,
+        value: &str,
+        grantee: &str,
+        grant: Grant,
+    ) -> Result<()> {
         self.store(object_id, value).await?;
-        self.grant(object_id, reader).await
+        self.grant(object_id, grantee, grant).await
     }
 
     /// Store a value under `object_id`, replacing any object already there.
@@ -274,15 +305,15 @@ impl Cosmian {
         Ok(())
     }
 
-    /// Let `reader` read `object_id`.
-    pub async fn grant(&self, object_id: &str, reader: &str) -> Result<()> {
+    /// Grant `grantee` `grant` on `object_id`.
+    pub async fn grant(&self, object_id: &str, grantee: &str, grant: Grant) -> Result<()> {
         let response = self
             .client
             .post(self.grant_endpoint.clone())
             .json(&Access {
                 unique_identifier: Some(UniqueIdentifier::TextString(object_id.to_owned())),
-                user_id: reader.to_owned(),
-                operation_types: Vec::from([KmipOperation::Get]),
+                user_id: grantee.to_owned(),
+                operation_types: grant.operations(),
             })
             .send()
             .await

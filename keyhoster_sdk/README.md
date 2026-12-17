@@ -1,8 +1,9 @@
 # keyhoster_sdk
 
 A Rust client for Keyhoster. Authenticate using GitLab PKCE or GitHub device
-authorization, retrieve a repository's environment set, and atomically merge it
-with a local `.env` template and machine-specific values.
+authorization, retrieve a repository's environment set, store new values for the
+variables it lists, and atomically merge a set with a local `.env` template and
+machine-specific values.
 
 The SDK does not depend on Cosmian or the server's policy. It needs only a
 Keyhoster HTTPS URL; the server publishes its login configuration at `/v1/login`.
@@ -57,5 +58,10 @@ Returned token and environment values are zeroized when dropped. They have no
 SDK. Authentication never writes to the terminal: the caller decides how to show the
 prompt, and login stops with an error once the cancellation future resolves.
 Existing tokens may be supplied directly to `Client::retrieve`.
+
+`Client::store(&token, project_id, set, variables)` replaces the values of variables
+the set already lists and needs the set's write role. It confirms the server stored
+exactly the variables it sent. Adding a variable to a set is an operator's policy
+edit, not a store.
 
 Disable default features to consume just the login configuration and wire types.

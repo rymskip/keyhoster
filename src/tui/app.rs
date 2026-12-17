@@ -99,7 +99,8 @@ pub enum FormAction {
         name: String,
     },
     SetValue {
-        object_id: String,
+        project_id: u64,
+        set: String,
         name: String,
     },
     ImportSeed,
@@ -736,6 +737,11 @@ impl App {
                         vec![
                             Field::text("Name", "development"),
                             Field::choice("Minimum role", ROLE_LABELS, 0),
+                            Field::choice(
+                                "Write role",
+                                ROLE_LABELS,
+                                role_index(AccessLevel::Owner),
+                            ),
                         ],
                     ),
                     FormAction::NewSet { project_id },
@@ -779,25 +785,27 @@ impl App {
                 )
             }
             Pane::Sets => {
-                let (project_id, set, role) = self.report(
+                let (project_id, set, role, write_role) = self.report(
                     self.selected_project
-                        .zip(
-                            self.selected_set()
-                                .map(|set| (set.name.clone(), set.minimum_access_level)),
-                        )
-                        .map(|(project_id, (set, role))| (project_id, set, role))
+                        .zip(self.selected_set().map(|set| {
+                            (
+                                set.name.clone(),
+                                set.minimum_access_level,
+                                set.minimum_write_access_level,
+                            )
+                        }))
+                        .map(|(project_id, (set, role, write_role))| {
+                            (project_id, set, role, write_role)
+                        })
                         .ok_or_else(|| "No set selected".to_owned()),
                 )?;
-                let role_index = AccessLevel::ALL
-                    .iter()
-                    .position(|level| *level == role)
-                    .unwrap_or(0);
                 self.open_form(
                     Form::new(
                         format!("Edit set {set}"),
                         vec![
                             Field::text("Name", set.clone()),
-                            Field::choice("Minimum role", ROLE_LABELS, role_index),
+                            Field::choice("Minimum role", ROLE_LABELS, role_index(role)),
+                            Field::choice("Write role", ROLE_LABELS, role_index(write_role)),
                         ],
                     ),
                     FormAction::EditSet { project_id, set },
@@ -832,20 +840,18 @@ impl App {
     }
 
     fn set_value(&mut self) -> Option<Effect> {
-        let variable = self.report(
-            self.selected_variable()
-                .filter(|_| self.pane == Pane::Variables)
-                .cloned()
-                .ok_or_else(|| "Select a variable to set its value".to_owned()),
-        )?;
+        let selection = if self.pane == Pane::Variables {
+            self.selected_triple()
+        } else {
+            Err("Select a variable to set its value".to_owned())
+        };
+        let (project_id, set, name) = self.report(selection)?;
         self.open_form(
-            Form::new(
-                format!("Set value of {}", variable.name),
-                vec![Field::secret("Value")],
-            ),
+            Form::new(format!("Set value of {name}"), vec![Field::secret("Value")]),
             FormAction::SetValue {
-                object_id: variable.object_id,
-                name: variable.name,
+                project_id,
+                set,
+                name,
             },
         )
     }
@@ -971,12 +977,12 @@ impl App {
             }
             FormAction::NewSet { project_id } => {
                 let name = form.trimmed(0).to_owned();
-                let role = role(form.choice(1));
                 find_project(&mut definition, *project_id)?
                     .sets
                     .push(EnvironmentSet {
                         name: name.clone(),
-                        minimum_access_level: role,
+                        minimum_access_level: role(form.choice(1)),
+                        minimum_write_access_level: role(form.choice(2)),
                         variables: Vec::new(),
                     });
                 self.selected_set = Some(name.clone());
@@ -987,6 +993,7 @@ impl App {
                 let entry = find_set(&mut definition, *project_id, set)?;
                 entry.name = name.clone();
                 entry.minimum_access_level = role(form.choice(1));
+                entry.minimum_write_access_level = role(form.choice(2));
                 self.selected_set = Some(name.clone());
                 self.save(definition, expected, format!("Updated set {name}"))
             }
@@ -1038,7 +1045,11 @@ impl App {
                 self.selected_variable = Some(renamed.clone());
                 self.save(definition, expected, format!("Renamed {name} to {renamed}"))
             }
-            FormAction::SetValue { object_id, name } => {
+            FormAction::SetValue {
+                project_id,
+                set,
+                name,
+            } => {
                 if form.value(0).is_empty() {
                     return Err("Enter a value".to_owned());
                 }
@@ -1047,7 +1058,8 @@ impl App {
                 }
                 self.revealed = None;
                 Ok(self.operator_job(Job::SetValue {
-                    object_id: object_id.clone(),
+                    project_id: *project_id,
+                    set: set.clone(),
                     name: name.clone(),
                     value: form.take(0),
                 }))
@@ -1369,6 +1381,13 @@ fn local_target(form: &Form, file: usize, cosmian: [usize; 4]) -> Result<LocalTa
 
 fn optional(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn role_index(role: AccessLevel) -> usize {
+    AccessLevel::ALL
+        .iter()
+        .position(|level| *level == role)
+        .unwrap_or(0)
 }
 
 fn role(choice: usize) -> AccessLevel {

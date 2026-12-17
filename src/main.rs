@@ -11,7 +11,7 @@ use keyhoster::{
     server::{AppState, probe, router},
     tui::{
         self,
-        config::{OperatorConfig, TuiConfig},
+        config::{OperatorConfig, Session, TuiConfig},
         log::LogSink,
     },
 };
@@ -69,8 +69,12 @@ enum Command {
         #[command(flatten)]
         local: LocalCosmianArgs,
     },
-    /// Import a set's variables into Keyhoster's Cosmian from a .env file or your own Cosmian.
+    /// Import a set's variables from a .env file or your own Cosmian: new
+    /// variables join the policy in Cosmian and every value is stored through
+    /// the server.
     Provision {
+        #[arg(long, env = "KEYHOSTER_URL")]
+        server: Url,
         #[command(flatten)]
         cosmian: CosmianArgs,
         #[command(flatten)]
@@ -154,6 +158,9 @@ struct ServeArgs {
     login: LoginArgs,
     #[arg(long, env = "GITHUB_CLIENT_SECRET_PATH")]
     github_client_secret: Option<PathBuf>,
+    /// The Cosmian identity that owns the policy, granted the values the server stores.
+    #[arg(long, env = "KEYHOSTER_OPERATOR")]
+    operator: String,
 }
 
 #[derive(ClapArgs)]
@@ -307,11 +314,12 @@ impl OptionalOperatorArgs {
                 Some(client_cert),
                 Some(client_key),
                 Some(ca),
-            ) => provision::validate_reader(&reader)
+            ) => provision::validate_identity(&reader)
                 .and_then(|()| Cosmian::mtls(&kms_url, &client_cert, &client_key, &ca))
                 .map(|cosmian| OperatorConfig {
                     store: PolicyStore::new(cosmian, self.policy_object, provider),
                     reader,
+                    session: Session::new(self.server.clone()),
                 })
                 .map_err(|cause| format!("Operator access failed: {cause:#}")),
             (_, _, _, _, _, _) => Err(format!("Set {} to manage keys.", missing.join(", "))),
@@ -326,6 +334,42 @@ impl OptionalOperatorArgs {
 
 fn init_terminal_logging() {
     tracing_subscriber::fmt().with_env_filter(LOG_FILTER).init();
+}
+
+/// Sign in through the server's provider in the browser; Ctrl-C abandons it.
+async fn sign_in(client: &Client) -> Result<Zeroizing<String>> {
+    let login = client
+        .login_config()
+        .await
+        .context("fetch server login configuration")?;
+    client
+        .authenticate(
+            &login,
+            |prompt| {
+                match &prompt {
+                    keyhoster_sdk::auth::LoginPrompt::Browser { url } => {
+                        eprintln!("Sign in with GitLab: {url}");
+                    }
+                    keyhoster_sdk::auth::LoginPrompt::DeviceCode {
+                        verification_uri,
+                        user_code,
+                    } => eprintln!(
+                        "Sign in at {verification_uri} and enter code {}",
+                        user_code.as_str()
+                    ),
+                }
+                if let Err(cause) = prompt.open_in_browser() {
+                    tracing::warn!(cause = %format!("{cause:#}"), "could not open browser; use the printed URL");
+                }
+            },
+            async {
+                tokio::signal::ctrl_c()
+                    .await
+                    .context("wait for interrupt")
+            },
+        )
+        .await
+        .context("authenticate with repository provider")
 }
 
 #[tokio::main]
@@ -363,8 +407,10 @@ async fn main() -> Result<()> {
                 store,
                 login,
                 github_client_secret,
+                operator,
             } = *arguments;
             init_terminal_logging();
+            provision::validate_identity(&operator).context("KEYHOSTER_OPERATOR")?;
             let login = login.config(store.provider)?;
             let http_client = http::client().context("initialize HTTP transport")?;
             let authorization = match login.provider() {
@@ -406,6 +452,7 @@ async fn main() -> Result<()> {
                         .context("configure server Cosmian identity")?,
                 ),
                 authorization,
+                operator,
             };
             let listener = TcpListener::bind(listen)
                 .await
@@ -442,38 +489,7 @@ async fn main() -> Result<()> {
                 }
             };
             let client = Client::new(server).context("configure Keyhoster SDK")?;
-            let login = client
-                .login_config()
-                .await
-                .context("fetch server login configuration")?;
-            let token = client
-                .authenticate(
-                    &login,
-                    |prompt| {
-                        match &prompt {
-                            keyhoster_sdk::auth::LoginPrompt::Browser { url } => {
-                                eprintln!("Sign in with GitLab: {url}");
-                            }
-                            keyhoster_sdk::auth::LoginPrompt::DeviceCode {
-                                verification_uri,
-                                user_code,
-                            } => eprintln!(
-                                "Sign in at {verification_uri} and enter code {}",
-                                user_code.as_str()
-                            ),
-                        }
-                        if let Err(cause) = prompt.open_in_browser() {
-                            tracing::warn!(cause = %format!("{cause:#}"), "could not open browser; use the printed URL");
-                        }
-                    },
-                    async {
-                        tokio::signal::ctrl_c()
-                            .await
-                            .context("wait for interrupt")
-                    },
-                )
-                .await
-                .context("authenticate with repository provider")?;
+            let token = sign_in(&client).await?;
             let environment = client
                 .retrieve(&token, project, &set)
                 .await
@@ -486,6 +502,7 @@ async fn main() -> Result<()> {
             eprintln!("Environment saved to {destination}");
         }
         Command::Provision {
+            server,
             cosmian,
             store,
             project,
@@ -530,11 +547,16 @@ async fn main() -> Result<()> {
                 eprintln!("Kept, not in the source: {}", plan.absent.join(", "));
             }
             let unchanged = plan.entries.len().saturating_sub(plan.writes());
-            provision::apply(&store, &reader, plan, |name| {
-                eprintln!("Provisioned {name}")
-            })
-            .await
-            .context("provision environment variables")?;
+            if plan.writes() > 0 {
+                let client = Client::new(server).context("configure Keyhoster SDK")?;
+                let token = sign_in(&client).await?;
+                provision::stage(&store, &reader, plan)
+                    .await
+                    .context("list the new variables")?
+                    .store(&client, &token, |name| eprintln!("Provisioned {name}"))
+                    .await
+                    .context("provision environment variables")?;
+            }
             eprintln!("{unchanged} values were already stored");
         }
     }

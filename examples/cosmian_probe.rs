@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use keyhoster::{
-    cosmian::{Cosmian, Endpoint},
+    cosmian::{Cosmian, Endpoint, Grant},
     local_environment::{LocalEnvironment, LocalTarget},
     policy::{AccessLevel, EnvironmentSet, Policy, PolicyDefinition, Project, Variable},
     policy_store::{PolicyError, PolicyStore},
-    provision::{self, Scope},
+    provision::{self, Scope, StagedValues},
 };
 use keyhoster_sdk::{config::ProviderKind, types::Environment};
 use std::{
@@ -14,12 +14,42 @@ use std::{
 use url::Url;
 use uuid::Uuid;
 
+/// Store staged values as the server's store route does: each one becomes the
+/// server identity's own object, granted to the operator.
+async fn store_as_server(
+    server: &Cosmian,
+    staged: StagedValues,
+    mut on_imported: impl FnMut(&str),
+) -> Result<Policy> {
+    let (_, set) = staged
+        .policy
+        .set(staged.project_id, &staged.set)
+        .context("staged set")?;
+    for name in staged.names() {
+        let variable = set
+            .variables
+            .iter()
+            .find(|variable| variable.name == name)
+            .with_context(|| format!("{name} is not listed"))?;
+        let value = staged
+            .value(name)
+            .with_context(|| format!("{name} has no value"))?;
+        server
+            .import(&variable.object_id, value, "operator", Grant::Manage)
+            .await
+            .with_context(|| format!("store {name} as the server"))?;
+        on_imported(name);
+    }
+    Ok(staged.policy)
+}
+
 /// Import a `.env` file's values for the set's listed variables, as `provision` does.
 async fn provision(
     store: &PolicyStore,
+    server: &Cosmian,
     policy: &Policy,
     source: &Path,
-    mut on_imported: impl FnMut(&str),
+    on_imported: impl FnMut(&str),
 ) -> Result<Policy> {
     let values = LocalEnvironment::File(source.to_owned()).read().await?;
     let plan = provision::plan(
@@ -32,7 +62,8 @@ async fn provision(
         Scope::Listed,
     )
     .await?;
-    provision::apply(store, "keyhoster", plan, |name| on_imported(name)).await
+    let staged = provision::stage(store, "keyhoster", plan).await?;
+    store_as_server(server, staged, on_imported).await
 }
 
 #[tokio::main]
@@ -84,6 +115,7 @@ async fn main() -> Result<()> {
             sets: vec![EnvironmentSet {
                 name: "development".to_owned(),
                 minimum_access_level: AccessLevel::Developer,
+                minimum_write_access_level: AccessLevel::Maintainer,
                 variables: vec![variable("DATABASE_PASSWORD"), variable("API_TOKEN")],
             }],
         }],
@@ -119,7 +151,7 @@ async fn main() -> Result<()> {
         writeln!(source, "{}=probe-secret", variable.name).context("write probe value")?;
     }
     let mut imported = Vec::new();
-    provision(&store, &loaded, source.path(), |name| {
+    provision(&store, &reader, &loaded, source.path(), |name| {
         imported.push(name.to_owned());
     })
     .await
@@ -167,7 +199,7 @@ async fn main() -> Result<()> {
         writeln!(source, "{}=duplicate", variable.name).context("add duplicate probe variable")?;
     }
     ensure!(
-        provision(&store, &loaded, source.path(), |_| {})
+        provision(&store, &reader, &loaded, source.path(), |_| {})
             .await
             .is_err(),
         "duplicate variables were accepted"
@@ -176,9 +208,9 @@ async fn main() -> Result<()> {
     for variable in &set.variables {
         writeln!(rotated, "{}=rotated-secret", variable.name).context("write rotation value")?;
     }
-    let rotation = provision(&store, &loaded, rotated.path(), |_| {})
+    let rotation = provision(&store, &reader, &loaded, rotated.path(), |_| {})
         .await
-        .context("replace and regrant objects")?;
+        .context("the server replaces the values it owns")?;
     ensure!(
         rotation.revision() == 1,
         "replacing listed values left the policy alone"
@@ -192,6 +224,13 @@ async fn main() -> Result<()> {
                 .as_str()
                 == "rotated-secret",
             "reader received stale value"
+        );
+        ensure!(
+            operator
+                .store(&variable.object_id, "operator-overwrite")
+                .await
+                .is_err(),
+            "the operator replaced a value the server owns"
         );
     }
 
@@ -257,10 +296,16 @@ async fn main() -> Result<()> {
     )
     .await
     .context("plan adopting the local Cosmian")?;
-    let adopted = provision::apply(&store, "keyhoster", plan, |_| {})
+    let staged = provision::stage(&store, "keyhoster", plan)
+        .await
+        .context("list the local Cosmian's variables")?;
+    let adopted = store_as_server(&reader, staged, |_| {})
         .await
         .context("adopt the local Cosmian's variables")?;
-    ensure!(adopted.revision() == 3, "adopting reserves, then lists");
+    ensure!(
+        adopted.revision() == 2,
+        "adopting lists the new variables once"
+    );
     let (_, adopted_set) = adopted.set(1, "development").context("adopted set")?;
     let mut added_objects = Vec::new();
     for name in &local_names {
@@ -327,7 +372,7 @@ async fn main() -> Result<()> {
         .save(cleaned, Some(retired.revision()), "keyhoster")
         .await
         .context("clear retired objects")?;
-    ensure!(cleaned.revision() == 5, "cleanup save is revision 5");
+    ensure!(cleaned.revision() == 4, "cleanup save is revision 4");
     operator
         .destroy(&policy_object)
         .await
@@ -345,9 +390,10 @@ async fn main() -> Result<()> {
             .context("remove probe value")?;
     }
     println!(
-        "Live Cosmian probe passed: policy create, conflict, reader load and outsider denial; provisioning, \
-         mTLS reader grant, duplicate rejection, rotation; local Cosmian write, Locate read-back and adoption; \
-         exists, destroy, idempotent destroy and retired cleanup."
+        "Live Cosmian probe passed: policy create, conflict, reader load and outsider denial; values stored \
+         by the server identity and granted to the operator, duplicate rejection, rotation, operator replace \
+         refused; local Cosmian write, Locate read-back and adoption; exists, destroy through the operator's \
+         grant, idempotent destroy and retired cleanup."
     );
     Ok(())
 }

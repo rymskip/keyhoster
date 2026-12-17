@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use keyhoster_sdk::client::Client;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -14,11 +15,11 @@ use crate::{
 /// How many stored values are compared at once.
 const CONCURRENCY: usize = 16;
 
-/// Reject reader identities that would grant access to everyone.
-pub fn validate_reader(reader: &str) -> Result<()> {
+/// Reject a grantee that would grant access to everyone.
+pub fn validate_identity(identity: &str) -> Result<()> {
     ensure!(
-        !reader.trim().is_empty() && reader != "*",
-        "reader must be a named Cosmian identity"
+        !identity.trim().is_empty() && identity != "*",
+        "a grantee must be a named Cosmian identity"
     );
     Ok(())
 }
@@ -146,18 +147,58 @@ pub async fn plan(
     })
 }
 
-/// Store the plan's included values, adding its new variables to the set.
+/// The values an import stores, once the policy lists every variable they belong to.
+pub struct StagedValues {
+    /// The policy after the import listed its new variables.
+    pub policy: Policy,
+    pub project_id: u64,
+    pub set: String,
+    values: BTreeMap<String, Zeroizing<String>>,
+}
+
+impl StagedValues {
+    pub fn names(&self) -> Vec<&str> {
+        self.values.keys().map(String::as_str).collect()
+    }
+
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(|value| value.as_str())
+    }
+
+    /// Store the values through the server, which owns them in Cosmian.
+    pub async fn store(
+        self,
+        server: &Client,
+        token: &str,
+        mut on_imported: impl FnMut(&str),
+    ) -> Result<Policy> {
+        if self.values.is_empty() {
+            return Ok(self.policy);
+        }
+        let stored = server
+            .store(token, self.project_id, &self.set, self.values)
+            .await
+            .context("store the values through Keyhoster (rerunning the import finishes it)")?;
+        for name in &stored.variables {
+            tracing::info!(
+                project_id = self.project_id,
+                set = self.set,
+                variable = %name,
+                "variable imported"
+            );
+            on_imported(name);
+        }
+        Ok(self.policy)
+    }
+}
+
+/// List the plan's new variables in the set and return the values to store.
 ///
-/// A new variable's object ID is reserved in the policy before its value is
-/// stored, so an interrupted import leaves retired entries for cleanup rather
-/// than orphans; rerunning the import finishes it.
-pub async fn apply(
-    store: &PolicyStore,
-    reader: &str,
-    plan: ImportPlan,
-    mut on_imported: impl FnMut(&str),
-) -> Result<Policy> {
-    validate_reader(reader)?;
+/// The server stores values only for variables a set lists, so new ones are
+/// listed first. An interrupted import leaves them listed without a value,
+/// which the set's retrieval reports until rerunning the import stores it.
+pub async fn stage(store: &PolicyStore, reader: &str, plan: ImportPlan) -> Result<StagedValues> {
+    validate_identity(reader)?;
     let policy = store.load().await?;
     ensure!(
         policy.revision() == plan.revision,
@@ -168,73 +209,45 @@ pub async fn apply(
     let (_, set) = policy
         .set(plan.project_id, &plan.set)
         .context("environment set disappeared since the review")?;
-    let mut targets = Vec::new();
-    let mut added = Vec::new();
-    for entry in plan.entries.iter().filter(|entry| entry.writes()) {
-        let object_id = match set
+    let added: Vec<Variable> = plan
+        .entries
+        .iter()
+        .filter(|entry| entry.writes())
+        .filter(|entry| {
+            !set.variables
+                .iter()
+                .any(|variable| variable.name == entry.name)
+        })
+        .map(|entry| Variable {
+            name: entry.name.clone(),
+            object_id: format!("keyhoster/{}", Uuid::new_v4()),
+        })
+        .collect();
+    let policy = if added.is_empty() {
+        policy
+    } else {
+        let mut definition = policy.definition().clone();
+        definition
+            .projects
+            .iter_mut()
+            .find(|project| project.id == plan.project_id)
+            .and_then(|project| project.sets.iter_mut().find(|set| set.name == plan.set))
+            .context("environment set disappeared since the review")?
             .variables
-            .iter()
-            .find(|variable| variable.name == entry.name)
-        {
-            Some(variable) => variable.object_id.clone(),
-            None => {
-                let object_id = format!("keyhoster/{}", Uuid::new_v4());
-                added.push(Variable {
-                    name: entry.name.clone(),
-                    object_id: object_id.clone(),
-                });
-                object_id
-            }
-        };
-        targets.push((entry, object_id));
-    }
-    let mut current = policy;
-    if !added.is_empty() {
-        let mut reserved = current.definition().clone();
-        reserved
-            .retired_objects
-            .extend(added.iter().map(|variable| variable.object_id.clone()));
-        current = store
-            .save(reserved, Some(current.revision()), reader)
-            .await?;
-    }
-    for (entry, object_id) in targets {
+            .extend(added);
         store
-            .cosmian()
-            .import(&object_id, &entry.value, reader)
-            .await
-            .with_context(|| {
-                format!(
-                    "import {} (rerunning the import finishes it; press c in Keys to clean up)",
-                    entry.name
-                )
-            })?;
-        tracing::info!(
-            project_id = plan.project_id,
-            set = plan.set,
-            variable = %entry.name,
-            "variable imported"
-        );
-        on_imported(&entry.name);
-    }
-    if added.is_empty() {
-        return Ok(current);
-    }
-    let mut definition = current.definition().clone();
-    definition.retired_objects.retain(|object_id| {
-        !added
-            .iter()
-            .any(|variable| variable.object_id == *object_id)
-    });
-    definition
-        .projects
-        .iter_mut()
-        .find(|project| project.id == plan.project_id)
-        .and_then(|project| project.sets.iter_mut().find(|set| set.name == plan.set))
-        .context("environment set disappeared while importing")?
-        .variables
-        .extend(added);
-    Ok(store
-        .save(definition, Some(current.revision()), reader)
-        .await?)
+            .save(definition, Some(policy.revision()), reader)
+            .await?
+    };
+    Ok(StagedValues {
+        policy,
+        project_id: plan.project_id,
+        set: plan.set,
+        values: plan
+            .entries
+            .into_iter()
+            .filter(PlannedValue::writes)
+            .map(|entry| (entry.name, entry.value))
+            .collect(),
+    })
 }

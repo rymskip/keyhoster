@@ -288,6 +288,7 @@ fn definition() -> PolicyDefinition {
             sets: vec![EnvironmentSet {
                 name: "development".to_owned(),
                 minimum_access_level: AccessLevel::Developer,
+                minimum_write_access_level: AccessLevel::Owner,
                 variables: vec![
                     Variable {
                         name: "DATABASE_PASSWORD".to_owned(),
@@ -362,13 +363,10 @@ async fn adopting_a_source_adds_its_unlisted_variables_and_skips_unticked_ones()
         }
     }
     assert_eq!(plan.writes(), 2);
-    let mut imported = Vec::new();
-    let saved = provision::apply(&store, "keyhoster", plan, |name| {
-        imported.push(name.to_owned());
-    })
-    .await
-    .unwrap();
-    assert_eq!(imported, ["DATABASE_PASSWORD", "STRIPE_SECRET_KEY"]);
+    let staged = provision::stage(&store, "keyhoster", plan).await.unwrap();
+    assert_eq!(staged.names(), ["DATABASE_PASSWORD", "STRIPE_SECRET_KEY"]);
+    assert_eq!(staged.value("STRIPE_SECRET_KEY"), Some("sk_test"));
+    let saved = &staged.policy;
     let (_, set) = saved.set(1, "development").unwrap();
     let stripe = set
         .variables
@@ -382,16 +380,20 @@ async fn adopting_a_source_adds_its_unlisted_variables_and_skips_unticked_ones()
             .all(|variable| variable.name != "MACHINE_ONLY_KEY")
     );
     assert!(saved.retired_objects().is_empty());
-    assert_eq!(saved.revision(), 3, "reserve, then list");
     assert_eq!(
-        fixture.kms.value(&stripe.object_id).as_deref(),
-        Some("sk_test")
+        saved.revision(),
+        2,
+        "the new variables are listed in one save"
     );
-    assert_eq!(fixture.kms.granted(&stripe.object_id), ["keyhoster"]);
-    assert_eq!(fixture.kms.value("object/database").as_deref(), Some("new"));
-    assert!(
-        fixture.kms.granted("object/api").is_empty(),
-        "an unchanged value is not rewritten"
+    assert_eq!(
+        fixture.kms.value(&stripe.object_id),
+        None,
+        "the server stores the values, not the operator"
+    );
+    assert_eq!(fixture.kms.value("object/database").as_deref(), Some("old"));
+    assert_eq!(
+        fixture.kms.granted(DEFAULT_POLICY_OBJECT),
+        ["keyhoster", "keyhoster"]
     );
 }
 
@@ -432,11 +434,13 @@ async fn a_listed_import_needs_every_listed_variable_and_ignores_the_rest() {
     .await
     .unwrap();
     assert!(plan.entries.iter().all(|entry| entry.name != "UNRELATED"));
-    let saved = provision::apply(&store, "keyhoster", plan, |_| {})
-        .await
-        .unwrap();
-    assert_eq!(saved.revision(), 1, "no variable was added");
-    assert_eq!(fixture.kms.value("object/smtp").as_deref(), Some("smtp"));
+    let staged = provision::stage(&store, "keyhoster", plan).await.unwrap();
+    assert_eq!(staged.policy.revision(), 1, "no variable was added");
+    assert_eq!(
+        staged.names(),
+        ["DATABASE_PASSWORD", "SMTP_PASSWORD"],
+        "an unchanged value is not sent again"
+    );
 }
 
 #[tokio::test]
@@ -459,7 +463,7 @@ async fn an_import_reviewed_against_an_older_policy_is_refused() {
         .save(policy.definition().clone(), Some(1), "keyhoster")
         .await
         .unwrap();
-    let refused = provision::apply(&store, "keyhoster", plan, |_| {}).await;
+    let refused = provision::stage(&store, "keyhoster", plan).await;
     assert!(
         refused
             .err()

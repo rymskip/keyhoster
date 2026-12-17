@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use keyhoster_sdk::{auth::LoginPrompt, client::Client, types::Environment};
+use reqwest::StatusCode;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -36,7 +37,8 @@ pub enum Job {
         value: Zeroizing<String>,
     },
     SetValue {
-        object_id: String,
+        project_id: u64,
+        set: String,
         name: String,
         value: Zeroizing<String>,
     },
@@ -214,25 +216,37 @@ async fn execute(
             value,
         } => {
             let operator = require(operator)?;
-            let saved = add_variable(
-                operator, definition, expected, project_id, &set, &name, &value,
-            )
-            .await?;
+            let saved =
+                add_variable(operator, definition, expected, project_id, &set, &name).await?;
             cleanup(operator, saved, reporter).await?;
+            store_values(
+                operator,
+                reporter,
+                cancel,
+                project_id,
+                &set,
+                [(name.clone(), value)],
+            )
+            .await
+            .with_context(|| format!("{name} is listed; set its value to finish"))?;
             Ok(Some(format!("Stored {name}")))
         }
         Job::SetValue {
-            object_id,
+            project_id,
+            set,
             name,
             value,
         } => {
             let operator = require(operator)?;
-            operator
-                .store
-                .cosmian()
-                .import(&object_id, &value, &operator.reader)
-                .await
-                .with_context(|| format!("store {name}"))?;
+            store_values(
+                operator,
+                reporter,
+                cancel,
+                project_id,
+                &set,
+                [(name.clone(), value)],
+            )
+            .await?;
             Ok(Some(format!("Updated {name}")))
         }
         Job::Cleanup => {
@@ -276,10 +290,14 @@ async fn execute(
                 plan.set,
                 plan.source
             );
-            provision::apply(&operator.store, &operator.reader, plan, |name| {
-                reporter.progress(format!("Imported {name}"));
-            })
-            .await?;
+            let staged = provision::stage(&operator.store, &operator.reader, plan).await?;
+            let (client, token) = signed_in(operator, reporter, cancel).await?;
+            staged
+                .store(client, &token, |name| {
+                    reporter.progress(format!("Imported {name}"));
+                })
+                .await
+                .inspect_err(|cause| forget_if_refused(operator, cause))?;
             Ok(Some(summary))
         }
         Job::Pull(request) => {
@@ -301,34 +319,16 @@ async fn execute(
     }
 }
 
-/// Reserve the new object ID in the policy before the object exists, so an
-/// interrupted add leaves a retired entry for cleanup instead of an orphan.
+/// List the variable in the policy. Its value is stored through the server
+/// next, which stores values only for variables a set lists.
 async fn add_variable(
     operator: &OperatorConfig,
-    definition: PolicyDefinition,
+    mut definition: PolicyDefinition,
     expected: Option<u64>,
     project_id: u64,
     set_name: &str,
     name: &str,
-    value: &str,
 ) -> Result<Policy> {
-    let object_id = format!("keyhoster/{}", Uuid::new_v4());
-    let mut reserved = definition;
-    reserved.retired_objects.push(object_id.clone());
-    let staged = operator
-        .store
-        .save(reserved, expected, &operator.reader)
-        .await?;
-    operator
-        .store
-        .cosmian()
-        .import(&object_id, value, &operator.reader)
-        .await
-        .with_context(|| format!("store {name}"))?;
-    let mut definition = staged.definition().clone();
-    definition
-        .retired_objects
-        .retain(|retired| *retired != object_id);
     definition
         .projects
         .iter_mut()
@@ -338,12 +338,82 @@ async fn add_variable(
         .variables
         .push(Variable {
             name: name.to_owned(),
-            object_id,
+            object_id: format!("keyhoster/{}", Uuid::new_v4()),
         });
     Ok(operator
         .store
-        .save(definition, Some(staged.revision()), &operator.reader)
+        .save(definition, expected, &operator.reader)
         .await?)
+}
+
+/// Store values through the server, signing in first when the session has no token.
+async fn store_values(
+    operator: &OperatorConfig,
+    reporter: &Reporter,
+    cancel: oneshot::Receiver<()>,
+    project_id: u64,
+    set: &str,
+    values: impl IntoIterator<Item = (String, Zeroizing<String>)>,
+) -> Result<()> {
+    let (client, token) = signed_in(operator, reporter, cancel).await?;
+    reporter.progress("Storing through Keyhoster");
+    client
+        .store(&token, project_id, set, values.into_iter().collect())
+        .await
+        .inspect_err(|cause| forget_if_refused(operator, cause))?;
+    Ok(())
+}
+
+/// The server client and a token for it, signing in when the session has none.
+async fn signed_in<'operator>(
+    operator: &'operator OperatorConfig,
+    reporter: &Reporter,
+    cancel: oneshot::Receiver<()>,
+) -> Result<(&'operator Client, Zeroizing<String>)> {
+    let client = operator
+        .session
+        .client()
+        .map_err(|reason| anyhow::anyhow!(reason))?;
+    if let Some(token) = operator.session.token() {
+        return Ok((client, token));
+    }
+    let token = authenticate(client, reporter, cancel).await?;
+    operator.session.keep(token.clone());
+    Ok((client, token))
+}
+
+/// Forget the session's token when the server refused it, so the next store signs in.
+fn forget_if_refused(operator: &OperatorConfig, cause: &anyhow::Error) {
+    let refused = cause
+        .chain()
+        .filter_map(|source| source.downcast_ref::<reqwest::Error>())
+        .any(|source| source.status() == Some(StatusCode::UNAUTHORIZED));
+    if refused {
+        operator.session.forget();
+    }
+}
+
+/// Sign in through the server's provider, reporting what the user must open.
+async fn authenticate(
+    client: &Client,
+    reporter: &Reporter,
+    cancel: oneshot::Receiver<()>,
+) -> Result<Zeroizing<String>> {
+    reporter.progress("Fetching login configuration");
+    let login = client.login_config().await?;
+    let prompts = reporter.clone();
+    client
+        .authenticate(
+            &login,
+            move |prompt| {
+                if let Err(cause) = prompt.open_in_browser() {
+                    tracing::warn!(cause = %format!("{cause:#}"), "open the login URL manually");
+                }
+                prompts.send(JobEvent::LoginPrompt(prompt));
+            },
+            async { cancel.await.context("login cancellation channel closed") },
+        )
+        .await
 }
 
 /// Destroy retired objects and drop the ones that are gone from the policy.
@@ -433,21 +503,7 @@ async fn pull(
     cancel: oneshot::Receiver<()>,
 ) -> Result<()> {
     let client = Client::new(request.server).context("configure Keyhoster client")?;
-    reporter.progress("Fetching login configuration");
-    let login = client.login_config().await?;
-    let prompts = reporter.clone();
-    let token = client
-        .authenticate(
-            &login,
-            move |prompt| {
-                if let Err(cause) = prompt.open_in_browser() {
-                    tracing::warn!(cause = %format!("{cause:#}"), "open the login URL manually");
-                }
-                prompts.send(JobEvent::LoginPrompt(prompt));
-            },
-            async { cancel.await.context("login cancellation channel closed") },
-        )
-        .await?;
+    let token = authenticate(&client, reporter, cancel).await?;
     reporter.progress("Retrieving environment");
     let environment = client
         .retrieve(&token, request.project_id, &request.set)

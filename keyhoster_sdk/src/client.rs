@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -6,7 +7,7 @@ use crate::{
     auth::{self, LoginPrompt},
     config::{LoginConfig, validate_https},
     http,
-    types::{Environment, valid_variable_name},
+    types::{Environment, StoreRequest, Stored, valid_variable_name},
 };
 
 /// HTTPS client that needs only the Keyhoster URL, never Cosmian or the policy.
@@ -58,18 +59,9 @@ impl Client {
     /// Retrieve exactly the requested project and environment set.
     pub async fn retrieve(&self, token: &str, project_id: u64, set: &str) -> Result<Environment> {
         ensure!(!token.is_empty(), "missing access token");
-        let mut endpoint =
-            http::endpoint(&self.base, "v1/projects/").context("construct environment URL")?;
-        endpoint
-            .path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("Keyhoster URL cannot hold path segments"))?
-            .pop_if_empty()
-            .push(&project_id.to_string())
-            .push("sets")
-            .push(set);
         let response = self
             .transport
-            .get(endpoint)
+            .get(self.set_endpoint(project_id, set)?)
             .bearer_auth(token)
             .send()
             .await
@@ -93,5 +85,54 @@ impl Client {
             );
         }
         Ok(environment)
+    }
+
+    /// Replace the values of variables the set already lists. Adding a variable
+    /// to a set is an operator's change to the policy, not a store.
+    pub async fn store(
+        &self,
+        token: &str,
+        project_id: u64,
+        set: &str,
+        variables: BTreeMap<String, Zeroizing<String>>,
+    ) -> Result<Stored> {
+        ensure!(!token.is_empty(), "missing access token");
+        ensure!(!variables.is_empty(), "no values to store");
+        for (name, value) in &variables {
+            ensure!(
+                valid_variable_name(name) && !value.contains('\0'),
+                "{name} is not a valid environment variable"
+            );
+        }
+        let names: Vec<String> = variables.keys().cloned().collect();
+        let response = self
+            .transport
+            .put(self.set_endpoint(project_id, set)?)
+            .bearer_auth(token)
+            .json(&StoreRequest { variables })
+            .send()
+            .await
+            .context("store environment values")?
+            .error_for_status()
+            .context("Keyhoster refused to store the values")?;
+        let stored: Stored = http::json(response).await.context("decode store receipt")?;
+        ensure!(
+            stored.project_id == project_id && stored.set == set && stored.variables == names,
+            "Keyhoster reported storing other variables than it was sent"
+        );
+        Ok(stored)
+    }
+
+    fn set_endpoint(&self, project_id: u64, set: &str) -> Result<Url> {
+        let mut endpoint =
+            http::endpoint(&self.base, "v1/projects/").context("construct environment URL")?;
+        endpoint
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("Keyhoster URL cannot hold path segments"))?
+            .pop_if_empty()
+            .push(&project_id.to_string())
+            .push("sets")
+            .push(set);
+        Ok(endpoint)
     }
 }

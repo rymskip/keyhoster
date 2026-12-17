@@ -63,12 +63,13 @@ Settings fixed for the life of a process come from the environment:
 | Variable | Used by | Meaning |
 | --- | --- | --- |
 | `KEYHOSTER_PROVIDER` | serve, provision, TUI | `gitlab` or `github` |
+| `KEYHOSTER_OPERATOR` | serve | the operator's Cosmian identity, granted reading and destroying the values the server stores |
 | `GITLAB_URL`, `GITLAB_CLIENT_ID`, `GITLAB_REDIRECT_URI` | serve | GitLab OAuth application |
 | `GITHUB_WEB_URL`, `GITHUB_API_URL`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET_PATH` | serve | GitHub OAuth application |
 | `COSMIAN_KMS_URL`, `COSMIAN_CLIENT_CERT_PATH`, `COSMIAN_CLIENT_KEY_PATH`, `COSMIAN_CA_PATH` | serve, provision, TUI | Cosmian mTLS identity |
-| `KEYHOSTER_READER` | provision, TUI | Cosmian identity granted read access to stored objects |
+| `KEYHOSTER_READER` | provision, TUI | the server's Cosmian identity, granted reading the policy |
 | `KEYHOSTER_POLICY_OBJECT` | serve, provision, TUI | policy object ID |
-| `KEYHOSTER_URL` | pull, TUI | Keyhoster server |
+| `KEYHOSTER_URL` | pull, provision, TUI | Keyhoster server |
 | `LOCAL_COSMIAN_KMS_URL`, `LOCAL_COSMIAN_CLIENT_CERT_PATH`, `LOCAL_COSMIAN_CLIENT_KEY_PATH`, `LOCAL_COSMIAN_CA_PATH` | pull, provision, TUI | your own Cosmian instance, used in place of a `.env` file |
 | `KEYHOSTER_LISTEN` | serve | listen address |
 
@@ -85,9 +86,11 @@ developer's machine for GitHub device login.
 Running `keyhoster` without a subcommand (or `keyhoster tui`) opens the terminal UI:
 
 - **Keys**: browse projects, sets and variables with each value's storage status. Add,
-  edit and delete projects, sets and variables, set or replace a value, and reveal one
-  value at a time (hidden again as soon as the selection moves). Needs the operator
-  settings above; without them only Pull is available.
+  edit and delete projects, sets and variables, set each set's read and write roles,
+  set or replace a value, and reveal one value at a time (hidden again as soon as the
+  selection moves). Needs the operator settings above; without them only Pull is
+  available. Values are stored through the server, so the first one in a session
+  signs in.
 - **Import**: read a `.env` file or a Cosmian instance, then review what it holds
   before anything is written. Every variable the source holds is listed as add, replace
   or unchanged; untick the ones to leave out. Variables the set does not list yet are
@@ -148,10 +151,12 @@ valid variable name; others, such as Keyhoster's own `keyhoster/…` objects, ar
 
 ## Provision variables
 
-Use an operator's Cosmian certificate, separate from Keyhoster's reader identity. The
-terminal UI's Import screen does the same interactively.
+Use an operator's Cosmian certificate, separate from Keyhoster's own identity, to list
+new variables in the policy; the values go through the server, after signing in, as
+the server's own objects. The terminal UI's Import screen does the same interactively.
 
 ```sh
+KEYHOSTER_URL=https://keys.example.com \
 KEYHOSTER_PROVIDER=gitlab \
 KEYHOSTER_READER=keyhoster \
 COSMIAN_KMS_URL=https://localhost:9998 \
@@ -165,17 +170,23 @@ Pass the `LOCAL_COSMIAN_*` settings in place of `--source` to read a Cosmian ins
 Without `--adopt`, only policy-listed variables are imported and the source must hold
 every one. With it, the source's other variables are added to the set too, and listed
 ones it lacks are kept and named. Values already stored unchanged are not rewritten.
-Each import replaces its object and grants the named reader access.
+Storing needs the set's write role.
 
-A new variable's object ID is reserved in the policy before its value is stored, and
-moved into the set once every value is stored, so a failed run leaves nothing
-unaccounted for: its objects are destroyed by the next cleanup. An import reviewed
-against one policy revision is refused if the policy changed before it is applied.
+New variables are listed in the set before their values are stored. A run that fails
+in between leaves them listed without a value; the set's retrieval answers `409`
+until rerunning the import stores them. An import reviewed against one policy
+revision is refused if the policy changed before it is applied.
+
+Cosmian lets only an object's owner replace it, so the server owns the values and the
+operator owns the policy. The server can read the policy but never change who may read
+or write a set; the operator can read and destroy values but replaces them only
+through the server.
 
 ## Run the server
 
 ```sh
 KEYHOSTER_PROVIDER=gitlab \
+KEYHOSTER_OPERATOR=operator \
 GITLAB_CLIENT_ID=registered-application-id \
 GITLAB_REDIRECT_URI=http://127.0.0.1:8765/callback \
 COSMIAN_KMS_URL=https://kms.example.internal:9998 \
@@ -188,10 +199,13 @@ COSMIAN_CA_PATH=/path/to/ca.crt \
 Keyhoster listens on `127.0.0.1:8080`; set `KEYHOSTER_LISTEN` for a container.
 `GET /healthz` checks the process. `GET /v1/login` returns the provider settings
 clients sign in with (public data only). `GET /v1/projects/{id}/sets/{name}` requires
-`Authorization: Bearer <provider OAuth access token>`. Responses use `no-store`.
-Until a policy is saved, retrievals answer `503`. There is no public KMIP proxy or
-provisioning endpoint. Audit logs record user ID, username, project, and set without
-values or tokens.
+`Authorization: Bearer <provider OAuth access token>`. `PUT` on the same path, with
+`{"variables": {"NAME": "value"}}`, replaces the values of variables the set lists and
+needs the set's write role; a variable the set does not list is refused, and nothing
+is written unless the whole request is valid. Responses use `no-store`. Until a
+policy is saved, requests answer `503`. There is no public KMIP proxy. Audit logs
+record user ID, username, project, set and the variables stored, without values or
+tokens.
 
 ## Compose deployment
 
@@ -200,7 +214,8 @@ Use `compose.yml` as a Docker Compose resource. It runs the published image
 set `KEYHOSTER_IMAGE` to pin another tag (each commit is tagged `sha-<short hash>`).
 Set `KEYHOSTER_PROVIDER` and, for
 GitLab, `GITLAB_CLIENT_ID` and `GITLAB_REDIRECT_URI` (plus `GITLAB_URL` for a
-self-managed instance). The image contains no policy; edit it from the terminal UI.
+self-managed instance). `KEYHOSTER_OPERATOR` names the operator's certificate CN,
+`operator` unless set. The image contains no policy; edit it from the terminal UI.
 
 The image's health check runs `keyhoster health`, which requests `/healthz` from the
 server on `KEYHOSTER_LISTEN`. It reports whether Keyhoster is serving, not whether Cosmian
@@ -229,10 +244,11 @@ there the files go in the service's own `certs/` directory
 
 - `server.crt` and `server.key`: Cosmian server identity, valid for DNS name `kms`.
 - `ca.crt`: trusted CA for the server and both clients.
-- `keyhoster.crt` and `keyhoster.key`: reader identity with CN `keyhoster`.
-- Operator certificate and key: retained separately for provisioning.
+- `keyhoster.crt` and `keyhoster.key`: the server's identity, with CN `keyhoster`.
+- Operator certificate and key (CN `operator`): retained on the workstation for
+  editing the policy.
 
-Keyhoster runs as UID/GID `65532`. Its mounted reader key must be readable by
+Keyhoster runs as UID/GID `65532`. Its mounted key must be readable by
 that identity, for example group-owned by `65532` with mode `0640`. The CA private
 key and operator identity are not mounted into either service. Manage keys through
 an operator-only connection to the internal KMS. Configure the reverse proxy to
@@ -244,9 +260,9 @@ avoid caching environment responses or logging authorization headers.
 pixi run verify
 ```
 
-Tests drive the actual Axum retrieval route against HTTP GitLab and GitHub fixtures and
-Cosmian-compatible KMIP messages, using Cosmian's official typed codec. They cover
-role checks, cross-project denial, invalid authentication, access changes with
+Tests drive the actual Axum retrieval and store routes against HTTP GitLab and GitHub
+fixtures and Cosmian-compatible KMIP messages, using Cosmian's official typed codec.
+They cover read and write role checks, cross-project denial, stores refused whole, invalid authentication, access changes with
 an existing token, stable GitHub repository identity, upstream failures, policy edits
 taking effect without a restart, and safe local file writes. TUI tests drive the
 key handling and render to a test terminal to check values stay masked. Live provider

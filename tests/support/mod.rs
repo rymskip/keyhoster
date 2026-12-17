@@ -10,11 +10,15 @@ use cosmian_kmip::{
     kmip_2_1::{
         kmip_data_structures::{KeyBlock, KeyMaterial, KeyValue},
         kmip_objects::{Object, ObjectType, SecretData},
-        kmip_operations::{Get, GetResponse},
+        kmip_operations::{
+            Destroy, DestroyResponse, Get, GetResponse, Import, ImportResponse, Revoke,
+            RevokeResponse,
+        },
         kmip_types::{KeyFormatType, UniqueIdentifier},
     },
     ttlv::{TTLV, from_ttlv, to_ttlv},
 };
+use cosmian_kms_access::access::{Access, SuccessResponse};
 use keyhoster::{
     authorization::Authorization,
     cosmian::Cosmian,
@@ -46,6 +50,14 @@ pub struct FixtureState {
     pub policy: Arc<Mutex<Option<String>>>,
     pub policy_gets: Arc<AtomicUsize>,
     pub value_gets: Arc<AtomicUsize>,
+    /// Values imported through the server, by object ID.
+    pub stored: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Each grant as (object ID, grantee).
+    pub grants: Arc<Mutex<Vec<(String, String)>>>,
+    /// A policy the next Import swaps in, as an operator's edit racing a store.
+    pub policy_after_import: Arc<Mutex<Option<String>>>,
+    /// Each object destroyed.
+    pub destroyed: Arc<Mutex<Vec<String>>>,
 }
 
 impl FixtureState {
@@ -277,6 +289,60 @@ fn not_found(unique_identifier: &UniqueIdentifier) -> Response {
 }
 
 async fn kms(State(state): State<FixtureState>, Json(request): Json<TTLV>) -> Response {
+    if request.tag == "Import" {
+        let import: Import = from_ttlv(request).expect("decode real KMIP Import");
+        assert_eq!(import.replace_existing, Some(true));
+        let Object::SecretData(secret) = import.object else {
+            panic!("Keyhoster imports SecretData only");
+        };
+        let bytes = secret
+            .key_block
+            .secret_data_bytes()
+            .expect("SecretData bytes");
+        let object_id = import.unique_identifier.to_string();
+        if object_id.ends_with("UNWRITABLE") {
+            return (StatusCode::UNAUTHORIZED, "does not own the object").into_response();
+        }
+        state.stored.lock().expect("stored lock").insert(
+            object_id,
+            String::from_utf8(bytes.to_vec()).expect("UTF-8 value"),
+        );
+        if let Some(edited) = state.policy_after_import.lock().expect("edit lock").take() {
+            *state.policy.lock().expect("policy lock") = Some(edited);
+        }
+        return Json(
+            to_ttlv(&ImportResponse {
+                unique_identifier: import.unique_identifier,
+            })
+            .expect("encode real KMIP ImportResponse"),
+        )
+        .into_response();
+    }
+    if request.tag == "Revoke" {
+        let revoke: Revoke = from_ttlv(request).expect("decode real KMIP Revoke");
+        let unique_identifier = revoke.unique_identifier.expect("revoked object ID");
+        return Json(
+            to_ttlv(&RevokeResponse { unique_identifier })
+                .expect("encode real KMIP RevokeResponse"),
+        )
+        .into_response();
+    }
+    if request.tag == "Destroy" {
+        let destroy: Destroy = from_ttlv(request).expect("decode real KMIP Destroy");
+        let unique_identifier = destroy.unique_identifier.expect("destroyed object ID");
+        let object_id = unique_identifier.to_string();
+        state.stored.lock().expect("stored lock").remove(&object_id);
+        state
+            .destroyed
+            .lock()
+            .expect("destroyed lock")
+            .push(object_id);
+        return Json(
+            to_ttlv(&DestroyResponse { unique_identifier })
+                .expect("encode real KMIP DestroyResponse"),
+        )
+        .into_response();
+    }
     let request: Get = from_ttlv(request).expect("decode real KMIP Get");
     let Some(unique_identifier) = request.unique_identifier else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -293,7 +359,32 @@ async fn kms(State(state): State<FixtureState>, Json(request): Json<TTLV>) -> Re
     if unique_identifier.to_string().ends_with("MISSING") {
         return not_found(&unique_identifier);
     }
-    secret_data(unique_identifier, b"fixture-secret".to_vec())
+    let stored = state
+        .stored
+        .lock()
+        .expect("stored lock")
+        .get(&unique_identifier.to_string())
+        .cloned();
+    secret_data(
+        unique_identifier,
+        stored
+            .unwrap_or_else(|| "fixture-secret".to_owned())
+            .into_bytes(),
+    )
+}
+
+async fn grant(State(state): State<FixtureState>, Json(access): Json<Access>) -> Response {
+    state.grants.lock().expect("grant lock").push((
+        access
+            .unique_identifier
+            .expect("grant names an object")
+            .to_string(),
+        access.user_id,
+    ));
+    Json(SuccessResponse {
+        success: "granted".to_owned(),
+    })
+    .into_response()
 }
 
 async fn spawn(router: Router) -> (Url, JoinHandle<()>) {
@@ -321,6 +412,7 @@ pub fn definition() -> PolicyDefinition {
                 sets: vec![EnvironmentSet {
                     name: "development".to_owned(),
                     minimum_access_level: AccessLevel::Developer,
+                    minimum_write_access_level: AccessLevel::Owner,
                     variables: vec![Variable {
                         name: "DATABASE_PASSWORD".to_owned(),
                         object_id: format!("project-{id}/DATABASE_PASSWORD"),
@@ -354,6 +446,10 @@ pub async fn fixture(definition: Option<PolicyDefinition>, provider: ProviderKin
         policy: Arc::new(Mutex::new(None)),
         policy_gets: Arc::new(AtomicUsize::new(0)),
         value_gets: Arc::new(AtomicUsize::new(0)),
+        stored: Arc::new(Mutex::new(BTreeMap::new())),
+        grants: Arc::new(Mutex::new(Vec::new())),
+        policy_after_import: Arc::new(Mutex::new(None)),
+        destroyed: Arc::new(Mutex::new(Vec::new())),
     };
     if let Some(definition) = &definition {
         state.store_policy(definition);
@@ -375,6 +471,7 @@ pub async fn fixture(definition: Option<PolicyDefinition>, provider: ProviderKin
     let (kms_url, kms_task) = spawn(
         Router::new()
             .route("/kmip/2_1", post(kms))
+            .route("/access/grant", post(grant))
             .with_state(state.clone()),
     )
     .await;
@@ -397,6 +494,7 @@ pub async fn fixture(definition: Option<PolicyDefinition>, provider: ProviderKin
         login: login(provider),
         policy: PolicyStore::new(cosmian, DEFAULT_POLICY_OBJECT.to_owned(), provider),
         authorization,
+        operator: "operator".to_owned(),
     });
     Fixture {
         router,

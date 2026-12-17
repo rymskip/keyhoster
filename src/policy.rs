@@ -36,7 +36,11 @@ pub struct Project {
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentSet {
     pub name: String,
+    /// The role that retrieves the set.
     pub minimum_access_level: AccessLevel,
+    /// The role that stores its values; never below the one that retrieves them.
+    #[serde(default = "AccessLevel::highest")]
+    pub minimum_write_access_level: AccessLevel,
     #[serde(default)]
     pub variables: Vec<Variable>,
 }
@@ -52,6 +56,15 @@ pub enum AccessLevel {
 
 impl AccessLevel {
     pub const ALL: [Self; 3] = [Self::Developer, Self::Maintainer, Self::Owner];
+
+    fn highest() -> Self {
+        Self::Owner
+    }
+
+    /// Whether this role includes everything `other` may do.
+    pub fn includes(self, other: Self) -> bool {
+        u8::from(self) >= u8::from(other)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -87,7 +100,7 @@ impl From<AccessLevel> for u8 {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Variable {
     pub name: String,
@@ -126,6 +139,13 @@ impl Policy {
                     valid_set_name(&set.name) && set_names.insert(&set.name),
                     "invalid or duplicate set name in project {}",
                     project.id
+                );
+                ensure!(
+                    set.minimum_write_access_level
+                        .includes(set.minimum_access_level),
+                    "set {} lets {} store values it cannot retrieve",
+                    set.name,
+                    set.minimum_write_access_level.label()
                 );
                 let mut names = BTreeSet::new();
                 for variable in &set.variables {
@@ -243,6 +263,7 @@ mod tests {
                     sets: vec![EnvironmentSet {
                         name: "development".to_owned(),
                         minimum_access_level: AccessLevel::Developer,
+                        minimum_write_access_level: AccessLevel::Owner,
                         variables: vec![Variable {
                             name: "DATABASE_PASSWORD".to_owned(),
                             object_id: format!("project-{id}/DATABASE_PASSWORD"),
@@ -326,6 +347,35 @@ mod tests {
         let mut referenced = definition();
         referenced.retired_objects = vec!["project-1/DATABASE_PASSWORD".to_owned()];
         assert!(Policy::new(referenced, ProviderKind::Gitlab).is_err());
+    }
+
+    #[test]
+    fn a_set_cannot_be_written_below_the_role_that_reads_it() {
+        let mut maintainer_set = definition();
+        maintainer_set.projects[0].sets[0].minimum_access_level = AccessLevel::Maintainer;
+        for (write, accepted) in [
+            (AccessLevel::Developer, false),
+            (AccessLevel::Maintainer, true),
+            (AccessLevel::Owner, true),
+        ] {
+            let mut candidate = maintainer_set.clone();
+            candidate.projects[0].sets[0].minimum_write_access_level = write;
+            assert_eq!(
+                Policy::new(candidate, ProviderKind::Gitlab).is_ok(),
+                accepted,
+                "write role {}",
+                write.label()
+            );
+        }
+    }
+
+    #[test]
+    fn a_set_stored_before_write_roles_is_written_by_owners() {
+        let set: EnvironmentSet = serde_json::from_str(
+            r#"{"name":"development","minimum_access_level":30,"variables":[]}"#,
+        )
+        .expect("set without a write role");
+        assert_eq!(set.minimum_write_access_level, AccessLevel::Owner);
     }
 
     #[test]

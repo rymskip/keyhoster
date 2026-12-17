@@ -12,7 +12,7 @@ use keyhoster::{
 };
 use keyhoster_sdk::{
     config::{LoginConfig, Provider, ProviderKind},
-    types::Environment,
+    types::{Environment, Stored},
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -37,6 +37,41 @@ async fn request(
         .oneshot(request.body(Body::empty()).expect("request body"))
         .await
         .expect("route response")
+}
+
+async fn store_request(
+    fixture: &support::Fixture,
+    token: Option<&str>,
+    project_id: u64,
+    body: &str,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/projects/{project_id}/sets/development"))
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    fixture
+        .router
+        .clone()
+        .oneshot(
+            request
+                .body(Body::from(body.to_owned()))
+                .expect("request body"),
+        )
+        .await
+        .expect("route response")
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("response bytes")
+            .to_vec(),
+    )
+    .expect("UTF-8 body")
 }
 
 #[tokio::test]
@@ -162,7 +197,7 @@ async fn roles_and_environment_sets_are_checked_independently() {
 }
 
 #[tokio::test]
-async fn partial_cosmian_failure_returns_no_environment_values() {
+async fn a_listed_variable_without_a_value_returns_no_environment_values() {
     let mut definition = definition();
     definition.projects[0].sets[0].variables.push(Variable {
         name: "MISSING".to_owned(),
@@ -170,7 +205,7 @@ async fn partial_cosmian_failure_returns_no_environment_values() {
     });
     let fixture = fixture(Some(definition), ProviderKind::Gitlab).await;
     let response = request(&fixture, Some("allowed"), 1).await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
     let bytes = to_bytes(response.into_body(), 1024)
         .await
         .expect("error bytes");
@@ -399,6 +434,7 @@ async fn policy_edits_apply_to_the_next_request_and_empty_sets_are_not_hosted() 
     added_set.projects[0].sets.push(EnvironmentSet {
         name: "production".to_owned(),
         minimum_access_level: AccessLevel::Developer,
+        minimum_write_access_level: AccessLevel::Owner,
         variables: vec![Variable {
             name: "PRODUCTION_TOKEN".to_owned(),
             object_id: "project-1/PRODUCTION_TOKEN".to_owned(),
@@ -418,6 +454,131 @@ async fn policy_edits_apply_to_the_next_request_and_empty_sets_are_not_hosted() 
         .await
         .expect("response");
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn storing_needs_the_write_role_and_stores_as_the_server() {
+    let mut definition = definition();
+    definition.projects[0].sets[0].minimum_write_access_level = AccessLevel::Maintainer;
+    let fixture = fixture(Some(definition), ProviderKind::Gitlab).await;
+    let body = r#"{"variables":{"DATABASE_PASSWORD":"rotated"}}"#;
+    assert_eq!(
+        request(&fixture, Some("allowed"), 1).await.status(),
+        StatusCode::OK,
+        "a Developer retrieves the set"
+    );
+    assert_eq!(
+        store_request(&fixture, Some("allowed"), 1, body)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "a Developer cannot store into it"
+    );
+    assert!(fixture.state.stored.lock().expect("stored lock").is_empty());
+    fixture.state.roles.lock().expect("role lock").insert(1, 40);
+    let response = store_request(&fixture, Some("allowed"), 1, body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let stored: Stored = serde_json::from_str(&body_text(response).await).expect("receipt");
+    assert_eq!(
+        (stored.project_id, stored.set.as_str(), stored.variables),
+        (1, "development", vec!["DATABASE_PASSWORD".to_owned()])
+    );
+    assert_eq!(
+        fixture
+            .state
+            .stored
+            .lock()
+            .expect("stored lock")
+            .get("project-1/DATABASE_PASSWORD")
+            .map(String::as_str),
+        Some("rotated")
+    );
+    assert_eq!(
+        *fixture.state.grants.lock().expect("grant lock"),
+        [(
+            "project-1/DATABASE_PASSWORD".to_owned(),
+            "operator".to_owned()
+        )]
+    );
+    let environment: Environment =
+        serde_json::from_str(&body_text(request(&fixture, Some("allowed"), 1).await).await)
+            .expect("environment response");
+    assert_eq!(
+        environment
+            .variables
+            .get("DATABASE_PASSWORD")
+            .map(|value| value.as_str()),
+        Some("rotated")
+    );
+}
+
+#[tokio::test]
+async fn a_store_is_refused_whole_before_anything_is_written() {
+    let fixture = fixture(Some(definition()), ProviderKind::Gitlab).await;
+    fixture.state.roles.lock().expect("role lock").insert(1, 50);
+    let listed = r#"{"variables":{"DATABASE_PASSWORD":"rotated"}}"#;
+    for token in [None, Some("invalid")] {
+        assert_eq!(
+            store_request(&fixture, token, 1, listed).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "token case {token:?}"
+        );
+    }
+    assert_eq!(
+        store_request(&fixture, Some("allowed"), 99, listed)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for body in [
+        r#"{"variables":{"DATABASE_PASSWORD":"rotated","UNLISTED":"value"}}"#,
+        r#"{"variables":{}}"#,
+        r#"{"variables":{"DATABASE_PASSWORD":"nul\u0000"}}"#,
+        r#"{"variables":{"DATABASE_PASSWORD":"rotated"},"extra":true}"#,
+    ] {
+        let response = store_request(&fixture, Some("allowed"), 1, body).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "body {body}"
+        );
+    }
+    assert!(fixture.state.stored.lock().expect("stored lock").is_empty());
+    assert!(fixture.state.grants.lock().expect("grant lock").is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_write_is_unavailable_and_echoes_no_value() {
+    let mut definition = definition();
+    definition.projects[0].sets[0].variables.push(Variable {
+        name: "UNWRITABLE".to_owned(),
+        object_id: "project-1/UNWRITABLE".to_owned(),
+    });
+    let fixture = fixture(Some(definition), ProviderKind::Gitlab).await;
+    fixture.state.roles.lock().expect("role lock").insert(1, 50);
+    let response = store_request(
+        &fixture,
+        Some("allowed"),
+        1,
+        r#"{"variables":{"DATABASE_PASSWORD":"first-secret","UNWRITABLE":"second-secret"}}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_text(response).await;
+    assert!(!body.contains("first-secret") && !body.contains("second-secret"));
+    assert_eq!(
+        fixture
+            .state
+            .stored
+            .lock()
+            .expect("stored lock")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["project-1/DATABASE_PASSWORD"],
+        "the values before the failure stay stored"
+    );
 }
 
 async fn serve(
@@ -472,4 +633,30 @@ async fn health_probe_fails_without_a_server_or_on_an_error_status() {
     let failure = probe(&client, address).await.expect_err("503 is unhealthy");
     assert!(format!("{failure:#}").contains("503"));
     task.abort();
+}
+
+#[tokio::test]
+async fn a_value_the_set_stops_listing_during_a_store_is_destroyed() {
+    let fixture = fixture(Some(definition()), ProviderKind::Gitlab).await;
+    fixture.state.roles.lock().expect("role lock").insert(1, 50);
+    let mut edited = definition();
+    edited.projects[0].sets[0]
+        .variables
+        .retain(|variable| variable.name != "DATABASE_PASSWORD");
+    *fixture.state.policy_after_import.lock().expect("edit lock") =
+        Some(serde_json::to_string(&edited).expect("encode edited policy"));
+    let response = store_request(
+        &fixture,
+        Some("allowed"),
+        1,
+        r#"{"variables":{"DATABASE_PASSWORD":"late-secret"}}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!body_text(response).await.contains("late-secret"));
+    assert_eq!(
+        *fixture.state.destroyed.lock().expect("destroyed lock"),
+        ["project-1/DATABASE_PASSWORD"]
+    );
+    assert!(fixture.state.stored.lock().expect("stored lock").is_empty());
 }

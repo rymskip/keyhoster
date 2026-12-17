@@ -9,7 +9,7 @@ use keyhoster::{
     provision::{ImportPlan, PlannedValue},
     tui::{
         app::{App, Effect, Pane, PolicyView, Popup, Screen},
-        config::{OperatorConfig, TuiConfig},
+        config::{OperatorConfig, Session, TuiConfig},
         form::Key,
         jobs::{Job, JobEvent, ObjectStatus, PullPreview, Refresh},
         ui,
@@ -27,8 +27,9 @@ fn operator_config() -> TuiConfig {
         &Url::parse("https://kms.invalid/").expect("KMS URL"),
     )
     .expect("Cosmian client");
+    let server = Url::parse("https://keys.example/").expect("server URL");
     TuiConfig {
-        server: Some(Url::parse("https://keys.example/").expect("server URL")),
+        server: Some(server.clone()),
         operator: Ok(OperatorConfig {
             store: PolicyStore::new(
                 cosmian,
@@ -36,6 +37,7 @@ fn operator_config() -> TuiConfig {
                 ProviderKind::Gitlab,
             ),
             reader: "keyhoster".to_owned(),
+            session: Session::new(Some(server)),
         }),
         local_cosmian: None,
     }
@@ -59,6 +61,7 @@ fn definition() -> PolicyDefinition {
             sets: vec![EnvironmentSet {
                 name: "development".to_owned(),
                 minimum_access_level: AccessLevel::Developer,
+                minimum_write_access_level: AccessLevel::Owner,
                 variables: vec![
                     Variable {
                         name: "DATABASE_PASSWORD".to_owned(),
@@ -303,14 +306,17 @@ fn setting_a_value_sends_it_to_the_job() {
     press(&mut app, &[Key::Right, Key::Right, Key::Char('s')]);
     type_text(&mut app, "rotated");
     let Some(Effect::Start(Job::SetValue {
-        object_id, value, ..
+        project_id,
+        set,
+        name,
+        value,
     })) = app.handle(Key::Enter)
     else {
-        panic!("setting a value starts the import job");
+        panic!("setting a value starts the store job");
     };
     assert_eq!(
-        (object_id.as_str(), value.as_str()),
-        ("object/database", "rotated")
+        (project_id, set.as_str(), name.as_str(), value.as_str()),
+        (1, "development", "DATABASE_PASSWORD", "rotated")
     );
 }
 
