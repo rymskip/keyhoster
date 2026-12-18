@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use crossterm::event::KeyEvent;
-use keyhoster_sdk::{auth::LoginPrompt, config::ProviderKind, types::valid_variable_name};
+use keyhoster_sdk::{config::ProviderKind, types::valid_variable_name};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
@@ -137,7 +137,7 @@ pub enum Popup {
     },
     Login {
         url: String,
-        code: Option<Zeroizing<String>>,
+        code: Zeroizing<String>,
     },
 }
 
@@ -329,13 +329,9 @@ impl App {
                 self.set_status(line, Tone::Info);
             }
             JobEvent::LoginPrompt(prompt) => {
-                let code = match prompt {
-                    LoginPrompt::Browser { .. } => None,
-                    LoginPrompt::DeviceCode { ref user_code, .. } => Some(user_code.clone()),
-                };
                 self.popup = Some(Popup::Login {
                     url: prompt.url().to_string(),
-                    code,
+                    code: prompt.user_code,
                 });
             }
             JobEvent::Refreshed(refresh) => self.refreshed(refresh),

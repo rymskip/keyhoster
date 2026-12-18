@@ -9,7 +9,6 @@ pub enum Provider {
     Gitlab {
         base_url: Url,
         client_id: String,
-        redirect_uri: Url,
     },
     Github {
         web_url: Url,
@@ -32,21 +31,9 @@ impl LoginConfig {
             Provider::Gitlab {
                 base_url,
                 client_id,
-                redirect_uri,
             } => {
                 validate_https(base_url).context("validate GitLab URL")?;
                 ensure!(!client_id.trim().is_empty(), "missing OAuth client ID");
-                ensure!(
-                    redirect_uri.scheme() == "http"
-                        && redirect_uri.host_str() == Some("127.0.0.1")
-                        && redirect_uri.port().is_some()
-                        && redirect_uri.path() == "/callback"
-                        && redirect_uri.username().is_empty()
-                        && redirect_uri.password().is_none()
-                        && redirect_uri.query().is_none()
-                        && redirect_uri.fragment().is_none(),
-                    "redirect_uri must be http://127.0.0.1:<port>/callback"
-                );
             }
             Provider::Github {
                 web_url,

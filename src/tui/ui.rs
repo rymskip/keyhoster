@@ -573,13 +573,11 @@ fn render_popup(frame: &mut Frame, popup: &Popup) {
             Color::Red,
         ),
         Popup::Login { url, code } => {
-            let mut lines = vec![
+            let lines = vec![
                 Line::from("Sign in at:"),
                 Line::styled(url.clone(), Style::default().fg(Color::Cyan)),
-            ];
-            if let Some(code) = code {
-                lines.push(Line::from(""));
-                lines.push(Line::from(vec![
+                Line::from(""),
+                Line::from(vec![
                     Span::raw("and enter the code "),
                     Span::styled(
                         code.to_string(),
@@ -587,13 +585,13 @@ fn render_popup(frame: &mut Frame, popup: &Popup) {
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     ),
-                ]));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::styled(
-                "Waiting for the browser… Esc cancels",
-                Style::default().fg(Color::DarkGray),
-            ));
+                ]),
+                Line::from(""),
+                Line::styled(
+                    "Waiting for the browser… Esc cancels",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ];
             ("Sign in".to_owned(), lines, Color::Cyan)
         }
     };

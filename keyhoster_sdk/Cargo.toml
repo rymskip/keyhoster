@@ -12,11 +12,10 @@ workspace = true
 
 [features]
 default = ["client"]
-client = ["dep:axum", "dep:dotenvy", "dep:oauth2", "dep:open", "dep:reqwest", "dep:tempfile", "dep:tokio", "dep:tracing"]
+client = ["dep:dotenvy", "dep:oauth2", "dep:open", "dep:reqwest", "dep:tempfile", "dep:tokio", "dep:tracing"]
 
 [dependencies]
 anyhow = "1"
-axum = { version = "0.8", optional = true }
 dotenvy = { version = "0.15", optional = true }
 oauth2 = { version = "5", default-features = false, features = ["timing-resistant-secret-traits"], optional = true }
 open = { version = "5", optional = true }
@@ -30,4 +29,4 @@ url = { version = "2", features = ["serde"] }
 zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
+axum = "0.8"

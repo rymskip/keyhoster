@@ -1,21 +1,9 @@
 use anyhow::{Context, Result, ensure};
-use axum::{
-    Router,
-    extract::{Query, State},
-    http::StatusCode,
-    routing::get,
-};
 use oauth2::{
-    AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, RedirectUrl, Scope,
-    TokenResponse, TokenUrl, basic::BasicClient,
+    ClientId, DeviceAuthorizationUrl, Scope, StandardDeviceAuthorizationResponse, TokenResponse,
+    TokenUrl, basic::BasicClient,
 };
 use reqwest::Client;
-use serde::Deserialize;
-use std::{sync::Arc, time::Duration};
-use tokio::{
-    net::TcpListener,
-    sync::{Mutex, oneshot},
-};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -24,66 +12,17 @@ use crate::{
     http,
 };
 
-type CallbackSender = oneshot::Sender<Result<String, String>>;
-
-#[derive(Clone)]
-struct CallbackState {
-    csrf: CsrfToken,
-    sender: Arc<Mutex<Option<CallbackSender>>>,
-}
-
-#[derive(Deserialize)]
-struct Callback {
-    state: String,
-    code: Option<String>,
-    error: Option<String>,
-}
-
-async fn callback(
-    State(state): State<CallbackState>,
-    Query(query): Query<Callback>,
-) -> (StatusCode, &'static str) {
-    if CsrfToken::new(query.state) != state.csrf {
-        return (StatusCode::BAD_REQUEST, "Invalid login state.");
-    }
-    let result = match (query.code, query.error) {
-        (Some(code), None) if !code.is_empty() => Ok(code),
-        (None, Some(error)) => Err(format!("GitLab denied authorization: {error}")),
-        _ => return (StatusCode::BAD_REQUEST, "Invalid authorization response."),
-    };
-    let Some(sender) = state.sender.lock().await.take() else {
-        return (StatusCode::CONFLICT, "Login already completed.");
-    };
-    if sender.send(result).is_err() {
-        tracing::warn!("login callback arrived after client stopped waiting");
-        return (StatusCode::GONE, "Login request expired.");
-    }
-    (
-        StatusCode::OK,
-        "GitLab authorization received. You can return to your terminal.",
-    )
-}
-
-/// What the user must do in a browser to finish signing in.
-pub enum LoginPrompt {
-    /// Open this GitLab authorization URL; the loopback callback completes login.
-    Browser { url: Url },
-    /// Open the GitHub verification page and enter the code.
-    DeviceCode {
-        verification_uri: Url,
-        user_code: Zeroizing<String>,
-    },
+/// What the user must do in a browser to finish signing in: open the
+/// provider's verification page, on any device, and enter the code.
+pub struct LoginPrompt {
+    pub verification_uri: Url,
+    pub user_code: Zeroizing<String>,
 }
 
 impl LoginPrompt {
     /// The page the user must visit.
     pub fn url(&self) -> &Url {
-        match self {
-            Self::Browser { url } => url,
-            Self::DeviceCode {
-                verification_uri, ..
-            } => verification_uri,
-        }
+        &self.verification_uri
     }
 
     /// Launch the system browser without blocking and without writing to the terminal.
@@ -92,33 +31,55 @@ impl LoginPrompt {
     }
 }
 
+/// Where one provider's device authorization grant is served, and what it asks for.
+struct DeviceGrant<'scopes> {
+    provider: &'static str,
+    device_url: Url,
+    token_url: Url,
+    scopes: &'scopes [&'scopes str],
+}
+
 pub async fn login(
     config: &LoginConfig,
     http_client: &Client,
     on_prompt: impl FnOnce(LoginPrompt) + Send,
     cancelled: impl Future<Output = Result<()>> + Send,
 ) -> Result<Zeroizing<String>> {
-    match config.provider() {
+    let (grant, client_id) = match config.provider() {
         Provider::Gitlab {
             base_url,
             client_id,
-            redirect_uri,
-        } => gitlab_login(
-            base_url,
-            client_id,
-            redirect_uri,
-            http_client,
-            on_prompt,
-            cancelled,
-        )
-        .await
-        .context("complete GitLab login"),
+        } => (gitlab_grant(base_url)?, client_id),
+        // GitHub's OAuth private-repository access is broader than GitLab's `read_api`.
         Provider::Github {
             web_url, client_id, ..
-        } => github_login(web_url, client_id, http_client, on_prompt, cancelled)
-            .await
-            .context("complete GitHub device login"),
-    }
+        } => (
+            DeviceGrant {
+                provider: "GitHub",
+                device_url: http::endpoint(web_url, "login/device/code")
+                    .context("locate GitHub device endpoint")?,
+                token_url: http::endpoint(web_url, "login/oauth/access_token")
+                    .context("locate GitHub token endpoint")?,
+                scopes: &["repo", "offline_access"],
+            },
+            client_id,
+        ),
+    };
+    let provider = grant.provider;
+    device_login(grant, client_id, http_client, on_prompt, cancelled)
+        .await
+        .with_context(|| format!("complete {provider} device login"))
+}
+
+fn gitlab_grant(base_url: &Url) -> Result<DeviceGrant<'static>> {
+    Ok(DeviceGrant {
+        provider: "GitLab",
+        device_url: http::endpoint(base_url, "oauth/authorize_device")
+            .context("locate GitLab device endpoint")?,
+        token_url: http::endpoint(base_url, "oauth/token")
+            .context("locate GitLab token endpoint")?,
+        scopes: &["read_api"],
+    })
 }
 
 async fn cancellation(cancelled: impl Future<Output = Result<()>>) -> anyhow::Error {
@@ -128,117 +89,45 @@ async fn cancellation(cancelled: impl Future<Output = Result<()>>) -> anyhow::Er
     }
 }
 
-async fn gitlab_login(
-    base_url: &Url,
-    client_id: &str,
-    redirect_uri: &Url,
-    http_client: &Client,
-    on_prompt: impl FnOnce(LoginPrompt),
-    cancelled: impl Future<Output = Result<()>>,
-) -> Result<Zeroizing<String>> {
-    let client = BasicClient::new(ClientId::new(client_id.to_owned()))
-        .set_auth_uri(AuthUrl::from_url(
-            http::endpoint(base_url, "oauth/authorize")
-                .context("locate GitLab authorization endpoint")?,
-        ))
-        .set_token_uri(TokenUrl::from_url(
-            http::endpoint(base_url, "oauth/token").context("locate GitLab token endpoint")?,
-        ))
-        .set_redirect_uri(RedirectUrl::from_url(redirect_uri.clone()));
-    let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-    let (authorization_url, csrf) = client
-        .authorize_url(CsrfToken::new_random)
-        .add_scope(Scope::new("read_api".to_owned()))
-        .set_pkce_challenge(challenge)
-        .url();
-    let listener = TcpListener::bind((
-        "127.0.0.1",
-        redirect_uri.port().context("redirect URI has no port")?,
-    ))
-    .await
-    .context("bind OAuth loopback callback")?;
-    let (sender, receiver) = oneshot::channel();
-    let router = Router::new()
-        .route("/callback", get(callback))
-        .with_state(CallbackState {
-            csrf,
-            sender: Arc::new(Mutex::new(Some(sender))),
-        });
-    let (shutdown_sender, shutdown_receiver) = oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                if shutdown_receiver.await.is_err() {
-                    tracing::warn!("OAuth callback shutdown sender disconnected");
-                }
-            })
-            .await
-            .context("serve OAuth callback")
-    });
-    on_prompt(LoginPrompt::Browser {
-        url: authorization_url,
-    });
-    let result = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(300), receiver) => {
-            result.context("GitLab login timed out")
-                .and_then(|result| result.context("OAuth callback disconnected"))
-                .and_then(|result| result.map_err(anyhow::Error::msg))
-        }
-        cause = cancellation(cancelled) => Err(cause),
-    };
-    shutdown_sender
-        .send(())
-        .map_err(|()| anyhow::anyhow!("OAuth callback server stopped before shutdown"))?;
-    server
-        .await
-        .context("join OAuth callback server")?
-        .context("finish OAuth callback server")?;
-    let token = client
-        .exchange_code(AuthorizationCode::new(
-            result.context("complete GitLab login")?,
-        ))
-        .set_pkce_verifier(verifier)
-        .request_async(&http::OAuthTransport::new(http_client))
-        .await
-        .context("exchange GitLab authorization code")?;
-    Ok(Zeroizing::new(token.access_token().secret().clone()))
-}
-
-async fn github_login(
-    web_url: &Url,
+/// The device authorization grant (RFC 8628). Nothing listens on this machine, so
+/// the browser that approves the code can be on another device.
+async fn device_login(
+    grant: DeviceGrant<'_>,
     client_id: &str,
     http_client: &Client,
     on_prompt: impl FnOnce(LoginPrompt),
     cancelled: impl Future<Output = Result<()>>,
 ) -> Result<Zeroizing<String>> {
-    use oauth2::{DeviceAuthorizationUrl, StandardDeviceAuthorizationResponse};
+    let DeviceGrant {
+        provider,
+        device_url,
+        token_url,
+        scopes,
+    } = grant;
     let client = BasicClient::new(ClientId::new(client_id.to_owned()))
-        .set_device_authorization_url(DeviceAuthorizationUrl::from_url(
-            http::endpoint(web_url, "login/device/code")
-                .context("locate GitHub device endpoint")?,
-        ))
-        .set_token_uri(TokenUrl::from_url(
-            http::endpoint(web_url, "login/oauth/access_token")
-                .context("locate GitHub token endpoint")?,
-        ));
+        .set_device_authorization_url(DeviceAuthorizationUrl::from_url(device_url))
+        .set_token_uri(TokenUrl::from_url(token_url));
+    let transport = http::OAuthTransport::new(http_client);
     let details: StandardDeviceAuthorizationResponse = client
         .exchange_device_code()
-        .add_scope(Scope::new("repo".to_owned()))
-        .add_scope(Scope::new("offline_access".to_owned()))
-        .request_async(&http::OAuthTransport::new(http_client))
+        .add_scopes(scopes.iter().map(|scope| Scope::new((*scope).to_owned())))
+        .request_async(&transport)
         .await
-        .context("request GitHub device authorization")?;
+        .with_context(|| format!("request {provider} device authorization"))?;
     ensure!(
         details.verification_uri().url().scheme() == "https",
-        "GitHub returned an insecure verification URL"
+        "{provider} returned an insecure verification URL"
     );
-    on_prompt(LoginPrompt::DeviceCode {
+    on_prompt(LoginPrompt {
         verification_uri: details.verification_uri().url().clone(),
         user_code: Zeroizing::new(details.user_code().secret().clone()),
     });
-    let transport = http::OAuthTransport::new(http_client);
     let token = tokio::select! {
-        token = client.exchange_device_access_token(&details).request_async(&transport, tokio::time::sleep, None) => token.context("complete GitHub device authorization")?,
+        token = client
+            .exchange_device_access_token(&details)
+            .request_async(&transport, tokio::time::sleep, None) => {
+            token.with_context(|| format!("complete {provider} device authorization"))?
+        }
         cause = cancellation(cancelled) => return Err(cause),
     };
     Ok(Zeroizing::new(token.access_token().secret().clone()))
@@ -246,75 +135,128 @@ async fn github_login(
 
 #[cfg(test)]
 mod tests {
-    use super::{CallbackState, LoginPrompt, callback, gitlab_login};
-    use axum::{
-        Router,
-        body::Body,
-        http::{Request, StatusCode},
-        routing::get,
+    use super::{DeviceGrant, LoginPrompt, device_login, gitlab_grant};
+    use axum::{Form, Json, Router, extract::State, http::StatusCode, routing::post};
+    use serde_json::{Value, json};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
-    use oauth2::CsrfToken;
-    use std::sync::Arc;
-    use tokio::sync::{Mutex, oneshot};
-    use tower::ServiceExt;
+    use tokio::sync::oneshot;
+    use url::Url;
 
-    #[tokio::test]
-    async fn callback_rejects_forged_state_and_consumes_valid_code_once() {
-        let (sender, receiver) = oneshot::channel();
-        let router = Router::new()
-            .route("/callback", get(callback))
-            .with_state(CallbackState {
-                csrf: CsrfToken::new("expected".to_owned()),
-                sender: Arc::new(Mutex::new(Some(sender))),
-            });
-        for (uri, expected) in [
-            (
-                "/callback?state=forged&code=stolen",
+    /// What the fake provider answers once the user acts on the code.
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Approve,
+        Deny,
+    }
+
+    #[derive(Clone)]
+    struct Provider {
+        verification_uri: &'static str,
+        outcome: Outcome,
+        polls: Arc<AtomicUsize>,
+    }
+
+    async fn authorize_device(
+        State(provider): State<Provider>,
+        Form(form): Form<HashMap<String, String>>,
+    ) -> (StatusCode, Json<Value>) {
+        if form.get("client_id").map(String::as_str) != Some("fixture-client")
+            || form.get("scope").map(String::as_str) != Some("read_api")
+        {
+            return (
                 StatusCode::BAD_REQUEST,
-            ),
-            ("/callback?state=expected&code=valid", StatusCode::OK),
-            (
-                "/callback?state=expected&code=replayed",
-                StatusCode::CONFLICT,
-            ),
-        ] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .body(Body::empty())
-                        .expect("callback request"),
-                )
-                .await
-                .expect("callback response");
-            assert_eq!(response.status(), expected);
+                Json(json!({"error": "invalid_request"})),
+            );
         }
-        assert_eq!(
-            receiver
-                .await
-                .expect("callback received")
-                .expect("valid code"),
-            "valid"
-        );
+        (
+            StatusCode::OK,
+            Json(json!({
+                "device_code": "fixture-device-code",
+                "user_code": "0A44L90H",
+                "verification_uri": provider.verification_uri,
+                "expires_in": 300,
+                "interval": 1,
+            })),
+        )
+    }
+
+    /// Pending on the first poll, then the outcome: the client must keep polling.
+    async fn token(
+        State(provider): State<Provider>,
+        Form(form): Form<HashMap<String, String>>,
+    ) -> (StatusCode, Json<Value>) {
+        if form.get("grant_type").map(String::as_str)
+            != Some("urn:ietf:params:oauth:grant-type:device_code")
+            || form.get("device_code").map(String::as_str) != Some("fixture-device-code")
+            || form.get("client_id").map(String::as_str) != Some("fixture-client")
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "invalid_grant"})),
+            );
+        }
+        if provider.polls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "authorization_pending"})),
+            );
+        }
+        match provider.outcome {
+            Outcome::Approve => (
+                StatusCode::OK,
+                Json(json!({
+                    "access_token": "fixture-token",
+                    "token_type": "Bearer",
+                    "expires_in": 7200,
+                    "scope": "read_api",
+                })),
+            ),
+            Outcome::Deny => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "access_denied"})),
+            ),
+        }
+    }
+
+    /// A GitLab on loopback serving the device grant's two endpoints.
+    async fn gitlab(verification_uri: &'static str, outcome: Outcome) -> (Url, Arc<AtomicUsize>) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route("/oauth/authorize_device", post(authorize_device))
+            .route("/oauth/token", post(token))
+            .with_state(Provider {
+                verification_uri,
+                outcome,
+                polls: Arc::clone(&polls),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake GitLab");
+        let address = listener.local_addr().expect("fake GitLab address");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (
+            Url::parse(&format!("http://{address}/")).expect("fake GitLab URL"),
+            polls,
+        )
+    }
+
+    fn grant(base: &Url) -> DeviceGrant<'static> {
+        gitlab_grant(base).expect("GitLab device grant")
     }
 
     #[tokio::test]
-    async fn cancelled_gitlab_login_reports_prompt_and_releases_callback_port() {
-        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("probe port")
-            .local_addr()
-            .expect("probe address")
-            .port();
-        let redirect =
-            url::Url::parse(&format!("http://127.0.0.1:{port}/callback")).expect("redirect URI");
-        let base = url::Url::parse("https://gitlab.example/").expect("GitLab URL");
+    async fn gitlab_login_prompts_with_the_code_and_polls_until_approved() {
+        let (base, polls) = gitlab("https://gitlab.example/oauth/device", Outcome::Approve).await;
         let (prompt_sender, prompt_receiver) = oneshot::channel();
-        let Err(error) = gitlab_login(
-            &base,
-            "client",
-            &redirect,
+        let token = device_login(
+            grant(&base),
+            "fixture-client",
             &crate::http::client().expect("HTTP client"),
             move |prompt| {
                 assert!(
@@ -322,22 +264,75 @@ mod tests {
                     "prompt receiver dropped"
                 );
             },
+            std::future::pending(),
+        )
+        .await
+        .expect("approved login");
+        assert_eq!(token.as_str(), "fixture-token");
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        let LoginPrompt {
+            verification_uri,
+            user_code,
+        } = prompt_receiver.await.expect("prompt sent");
+        assert_eq!(
+            verification_uri.as_str(),
+            "https://gitlab.example/oauth/device"
+        );
+        assert_eq!(user_code.as_str(), "0A44L90H");
+    }
+
+    #[tokio::test]
+    async fn denied_gitlab_login_fails() {
+        let (base, _) = gitlab("https://gitlab.example/oauth/device", Outcome::Deny).await;
+        let Err(error) = device_login(
+            grant(&base),
+            "fixture-client",
+            &crate::http::client().expect("HTTP client"),
+            |_| {},
+            std::future::pending(),
+        )
+        .await
+        else {
+            panic!("a denied login must fail");
+        };
+        assert!(format!("{error:#}").contains("access_denied"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_gitlab_login_stops_polling() {
+        let (base, _) = gitlab("https://gitlab.example/oauth/device", Outcome::Approve).await;
+        let Err(error) = device_login(
+            grant(&base),
+            "fixture-client",
+            &crate::http::client().expect("HTTP client"),
+            |_| {},
             async { Ok(()) },
         )
         .await
         else {
-            panic!("cancelled login must fail");
-        };
-        assert!(format!("{error:#}").contains("login cancelled"));
-        let LoginPrompt::Browser { url } = prompt_receiver.await.expect("prompt sent") else {
-            panic!("GitLab prompts with a browser URL");
+            panic!("a cancelled login must fail");
         };
         assert!(
-            url.as_str()
-                .starts_with("https://gitlab.example/oauth/authorize")
+            format!("{error:#}").contains("login cancelled"),
+            "{error:#}"
         );
-        tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .expect("callback port released after cancellation");
+    }
+
+    #[tokio::test]
+    async fn an_insecure_verification_page_is_refused_before_prompting() {
+        let (base, polls) = gitlab("http://gitlab.example/oauth/device", Outcome::Approve).await;
+        let Err(error) = device_login(
+            grant(&base),
+            "fixture-client",
+            &crate::http::client().expect("HTTP client"),
+            |_| panic!("an insecure page must not be shown"),
+            std::future::pending(),
+        )
+        .await
+        else {
+            panic!("an insecure verification page must fail");
+        };
+        assert!(format!("{error:#}").contains("insecure"), "{error:#}");
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
     }
 }

@@ -429,7 +429,6 @@ pub fn login(provider: ProviderKind) -> LoginConfig {
         ProviderKind::Gitlab => Provider::Gitlab {
             base_url: Url::parse("https://gitlab.com/").expect("GitLab URL"),
             client_id: "fixture-client".to_owned(),
-            redirect_uri: Url::parse("http://127.0.0.1:8765/callback").expect("redirect URI"),
         },
         ProviderKind::Github => Provider::Github {
             web_url: Url::parse("https://github.com/").expect("GitHub web URL"),

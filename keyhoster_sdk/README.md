@@ -1,7 +1,7 @@
 # keyhoster_sdk
 
-A Rust client for Keyhoster. Authenticate using GitLab PKCE or GitHub device
-authorization, retrieve a repository's environment set, store new values for the
+A Rust client for Keyhoster. Authenticate through GitLab's or GitHub's device
+authorization grant, retrieve a repository's environment set, store new values for the
 variables it lists, and atomically merge a set with a local `.env` template and
 machine-specific values.
 
@@ -29,7 +29,7 @@ async fn initialize() -> Result<()> {
         .authenticate(
             &login,
             |prompt| {
-                eprintln!("Sign in at {}", prompt.url());
+                eprintln!("Sign in at {} with the code {}", prompt.url(), prompt.user_code.as_str());
                 if let Err(cause) = prompt.open_in_browser() {
                     eprintln!("Open the URL manually: {cause:#}");
                 }
@@ -48,9 +48,10 @@ async fn initialize() -> Result<()> {
 ```
 
 `LoginConfig::new` with a `Provider` builds the configuration directly instead.
-For GitHub, the prompt is `LoginPrompt::DeviceCode`, carrying the code to enter on the
-verification page. Device login requests `repo` and `offline_access`:
-GitHub's OAuth private-repository access is broader than GitLab's `read_api`.
+Both providers sign in with the device authorization grant: the prompt carries the
+verification page and the code to enter there, so the browser can be on another
+device. GitLab login requests `read_api`; GitHub login requests `repo` and
+`offline_access`, as GitHub's OAuth private-repository access is broader.
 The workstation receives no application secret. Keyhoster validates tokens using
 the server's application secret and checks current repository permissions.
 

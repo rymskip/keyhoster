@@ -3,7 +3,7 @@ services:
     image: ${KEYHOSTER_IMAGE:-ghcr.io/rymskip/keyhoster:latest}
     environment:
       KEYHOSTER_LISTEN: 0.0.0.0:8080
-      # `gitlab` or `github`. No message after `:?`: Coolify takes one as the value.
+      # `gitlab` or `github`. No message after `:?`: some deploy tools read one as the value.
       KEYHOSTER_PROVIDER: ${KEYHOSTER_PROVIDER:?}
       # The operator certificate's CN, granted the values Keyhoster stores.
       KEYHOSTER_OPERATOR: ${KEYHOSTER_OPERATOR:-operator}
@@ -11,7 +11,6 @@ services:
       KEYHOSTER_POLICY_OBJECT:
       GITLAB_URL:
       GITLAB_CLIENT_ID:
-      GITLAB_REDIRECT_URI:
       COSMIAN_KMS_URL: https://kms:9998
       COSMIAN_CLIENT_CERT_PATH: /run/keyhoster/client.crt
       COSMIAN_CLIENT_KEY_PATH: /run/keyhoster/client.key

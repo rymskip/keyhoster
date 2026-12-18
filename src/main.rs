@@ -213,8 +213,6 @@ struct LoginArgs {
     gitlab_url: Url,
     #[arg(long, env = "GITLAB_CLIENT_ID")]
     gitlab_client_id: Option<String>,
-    #[arg(long, env = "GITLAB_REDIRECT_URI")]
-    gitlab_redirect_uri: Option<Url>,
     #[arg(long, env = "GITHUB_WEB_URL", default_value = "https://github.com/")]
     github_web_url: Url,
     #[arg(
@@ -240,14 +238,11 @@ impl LoginArgs {
                     client_id: self
                         .gitlab_client_id
                         .context("set GITLAB_CLIENT_ID for GitLab login")?,
-                    redirect_uri: self
-                        .gitlab_redirect_uri
-                        .context("set GITLAB_REDIRECT_URI for GitLab login")?,
                 }
             }
             ProviderKind::Github => {
                 anyhow::ensure!(
-                    self.gitlab_client_id.is_none() && self.gitlab_redirect_uri.is_none(),
+                    self.gitlab_client_id.is_none(),
                     "GitLab settings are set but KEYHOSTER_PROVIDER is github"
                 );
                 Provider::Github {
@@ -350,18 +345,11 @@ async fn sign_in(client: &Client) -> Result<Zeroizing<String>> {
         .authenticate(
             &login,
             |prompt| {
-                match &prompt {
-                    keyhoster_sdk::auth::LoginPrompt::Browser { url } => {
-                        eprintln!("Sign in with GitLab: {url}");
-                    }
-                    keyhoster_sdk::auth::LoginPrompt::DeviceCode {
-                        verification_uri,
-                        user_code,
-                    } => eprintln!(
-                        "Sign in at {verification_uri} and enter code {}",
-                        user_code.as_str()
-                    ),
-                }
+                eprintln!(
+                    "Sign in at {} and enter code {}",
+                    prompt.verification_uri,
+                    prompt.user_code.as_str()
+                );
                 if let Err(cause) = prompt.open_in_browser() {
                     tracing::warn!(cause = %format!("{cause:#}"), "could not open browser; use the printed URL");
                 }

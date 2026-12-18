@@ -521,7 +521,7 @@ fn pull_shows_the_login_prompt_cancels_on_escape_and_previews_names_only() {
             .collect::<Vec<_>>(),
         ["API_KEY", "DATABASE_PASSWORD"]
     );
-    app.apply(JobEvent::LoginPrompt(LoginPrompt::DeviceCode {
+    app.apply(JobEvent::LoginPrompt(LoginPrompt {
         verification_uri: Url::parse("https://github.com/login/device").expect("URL"),
         user_code: Zeroizing::new("ABCD-1234".to_owned()),
     }));

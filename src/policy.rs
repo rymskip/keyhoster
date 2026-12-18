@@ -203,10 +203,18 @@ impl Policy {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicySeed {
-    /// Provider settings from the compiled era; they now come from the server environment.
-    pub auth: Option<keyhoster_sdk::config::Provider>,
+    /// Provider settings from the compiled era; they now come from the server
+    /// environment, so only the provider is read, to refuse a seed for the other one.
+    pub auth: Option<LegacyAuth>,
     #[serde(default)]
     pub projects: Vec<Project>,
+}
+
+/// A legacy seed's `[auth]` table. Its other fields named an OAuth setup that no
+/// longer exists, so they are accepted and ignored.
+#[derive(Deserialize)]
+pub struct LegacyAuth {
+    pub provider: ProviderKind,
 }
 
 impl PolicySeed {
@@ -423,9 +431,7 @@ object_id = "gitlab/project-1/development/DATABASE_PASSWORD"
         )
         .expect("legacy policy");
         assert_eq!(
-            seed.auth
-                .as_ref()
-                .map(keyhoster_sdk::config::Provider::kind),
+            seed.auth.as_ref().map(|auth| auth.provider),
             Some(ProviderKind::Gitlab)
         );
         let policy =

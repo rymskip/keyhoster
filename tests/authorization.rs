@@ -229,7 +229,6 @@ fn login_configuration_rejects_insecure_provider_urls() {
         LoginConfig::new(Provider::Gitlab {
             base_url: url::Url::parse("http://gitlab.com/").expect("GitLab URL"),
             client_id: "fixture-client".to_owned(),
-            redirect_uri: url::Url::parse("http://127.0.0.1:8765/callback").expect("redirect URI"),
         })
         .is_err()
     );

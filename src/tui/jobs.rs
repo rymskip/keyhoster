@@ -462,9 +462,9 @@ async fn import_seed(operator: &OperatorConfig, path: &std::path::Path) -> Resul
     let seed: PolicySeed = toml::from_str(&source).context("parse policy TOML")?;
     if let Some(auth) = &seed.auth {
         ensure!(
-            auth.kind() == operator.store.provider(),
+            auth.provider == operator.store.provider(),
             "policy was written for {} but KEYHOSTER_PROVIDER is {}",
-            auth.kind(),
+            auth.provider,
             operator.store.provider()
         );
     }

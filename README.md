@@ -65,7 +65,7 @@ Settings fixed for the life of a process come from the environment:
 | --- | --- | --- |
 | `KEYHOSTER_PROVIDER` | serve, provision, TUI | `gitlab` or `github` |
 | `KEYHOSTER_OPERATOR` | serve | the operator's Cosmian identity, granted reading and destroying the values the server stores |
-| `GITLAB_URL`, `GITLAB_CLIENT_ID`, `GITLAB_REDIRECT_URI` | serve | GitLab OAuth application |
+| `GITLAB_URL`, `GITLAB_CLIENT_ID` | serve | GitLab OAuth application |
 | `GITHUB_WEB_URL`, `GITHUB_API_URL`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET_PATH` | serve | GitHub OAuth application |
 | `COSMIAN_KMS_URL`, `COSMIAN_CLIENT_CERT_PATH`, `COSMIAN_CLIENT_KEY_PATH`, `COSMIAN_CA_PATH` | serve, provision, TUI | Cosmian mTLS identity |
 | `KEYHOSTER_READER` | provision, TUI | the server's Cosmian identity, granted reading the policy |
@@ -74,13 +74,18 @@ Settings fixed for the life of a process come from the environment:
 | `LOCAL_COSMIAN_KMS_URL`, `LOCAL_COSMIAN_CLIENT_CERT_PATH`, `LOCAL_COSMIAN_CLIENT_KEY_PATH`, `LOCAL_COSMIAN_CA_PATH` | pull, provision, TUI | your own Cosmian instance, used in place of a `.env` file |
 | `KEYHOSTER_LISTEN` | serve | listen address |
 
-Register a **public** GitLab OAuth application with `read_api` and the exact loopback
-redirect URI given in `GITLAB_REDIRECT_URI`. PKCE does not require a client secret.
+Both providers sign in with the device authorization grant: the client prints a
+code, and the user enters it on the provider's page in any browser, on any device.
+Nothing listens on the developer's machine, so signing in from a server over SSH
+needs no port forward, and the workstation holds no application secret.
+
+For GitLab (17.9 or later), register a **non-confidential** OAuth application with
+`read_api` and turn on its device authorization grant. GitLab requires a redirect URI
+when the application is created; the device grant never uses it.
 
 For GitHub, register an OAuth app and enable device authorization and expiring access
 tokens. Each GitHub project in the policy needs the repository's numeric ID and its
-`owner/repository` path. No callback listener or application secret is needed on the
-developer's machine for GitHub device login.
+`owner/repository` path.
 
 ## Terminal UI
 
@@ -119,12 +124,10 @@ KEYHOSTER_URL=https://keys.example.com pixi run pull -- \
 
 `--variables` names what the pull asks for, as a comma-separated list or the path of
 a `.csv` file of names; the set's other variables are never sent. The default set is
-`development`. For GitLab, the client opens the browser, verifies
-the loopback callback's CSRF state, exchanges the code using PKCE, and sends the
-access token to Keyhoster over HTTPS. Tokens are not persisted.
-
-For GitHub, the client opens the device verification page and prints the code to
-enter. The OAuth library handles pending authorization, rate limiting, and expiry.
+`development`. The client opens the provider's device verification page and prints
+the code to enter there, then sends the access token to Keyhoster over HTTPS. The
+OAuth library handles pending authorization, rate limiting, and expiry. Tokens are
+not persisted.
 
 Template values are merged with existing local values, then retrieved values
 replace their named entries. Other local values remain intact. The file is
@@ -191,7 +194,6 @@ through the server.
 KEYHOSTER_PROVIDER=gitlab \
 KEYHOSTER_OPERATOR=operator \
 GITLAB_CLIENT_ID=registered-application-id \
-GITLAB_REDIRECT_URI=http://127.0.0.1:8765/callback \
 COSMIAN_KMS_URL=https://kms.example.internal:9998 \
 COSMIAN_CLIENT_CERT_PATH=/path/to/keyhoster.crt \
 COSMIAN_CLIENT_KEY_PATH=/path/to/keyhoster.key \
@@ -218,7 +220,7 @@ Use `compose.yml` as a Docker Compose resource. It runs the published image
 `ghcr.io/rymskip/keyhoster:latest`, built from `main` by `.github/workflows/image.yml`;
 set `KEYHOSTER_IMAGE` to pin another tag (each commit is tagged `sha-<short hash>`).
 Set `KEYHOSTER_PROVIDER` and, for
-GitLab, `GITLAB_CLIENT_ID` and `GITLAB_REDIRECT_URI` (plus `GITLAB_URL` for a
+GitLab, `GITLAB_CLIENT_ID` (plus `GITLAB_URL` for a
 self-managed instance). `KEYHOSTER_OPERATOR` names the operator's certificate CN,
 `operator` unless set. The image contains no policy; edit it from the terminal UI.
 
@@ -243,9 +245,9 @@ pixi run certificates /path/to/keyhoster-certs
 ```
 
 They are valid for 825 days (`--days`). Mount certificates from `KEYHOSTER_CERT_DIR`.
-Coolify resolves a volume path's variable to its default when the compose is saved, so
-there the files go in the service's own `certs/` directory
-(`/data/coolify/services/<uuid>/certs`); a missing file is mounted as an empty directory:
+A deploy tool that resolves a volume path's variable to its default when the compose
+is saved reads them from `./certs` beside the compose file. A missing file is mounted
+as an empty directory:
 
 - `server.crt` and `server.key`: Cosmian server identity, valid for DNS name `kms`.
 - `ca.crt`: trusted CA for the server and both clients.

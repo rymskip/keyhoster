@@ -41,7 +41,7 @@ impl Client {
             .context("decode and validate login configuration")
     }
 
-    /// Authenticate through GitLab PKCE or GitHub device authorization.
+    /// Authenticate through the provider's device authorization grant.
     ///
     /// `on_prompt` receives what the user must open; login stops with an error
     /// once `cancelled` resolves.

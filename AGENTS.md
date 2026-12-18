@@ -45,8 +45,8 @@ Workspace of two crates:
   policy, values through the server. Settings that are fixed for a process (provider,
   Cosmian identity, reader, operator, policy object ID) come from env-backed clap
   arguments.
-- `keyhoster_sdk`: the reusable client. OAuth login (`auth.rs`: GitLab PKCE with a
-  loopback callback, GitHub device flow), the retrieval and store client, the
+- `keyhoster_sdk`: the reusable client. OAuth login (`auth.rs`: the device authorization grant for
+  GitLab and GitHub), the retrieval and store client, the
   `/v1/login` config fetch, wire types and the `.env` merge and atomic write
   (`environment_file.rs`). Login reports what the user must open through an
   `on_prompt` callback and stops when a caller-supplied future resolves, so it never
